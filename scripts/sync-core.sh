@@ -39,8 +39,21 @@ for pkg in oc-leakguard; do
 done
 
 if [ "$MODE" = "--check" ]; then
+  # Versions drift the same way the core/ copies did: nothing compared them, so
+  # packages/pi-leakguard sat at 0.13.2 through two releases while the root went
+  # to 0.13.4. The sub-packages are name reservations, not published artifacts,
+  # but a stale version is still a lie in the same way a stale copy is.
+  ROOTVER=$(sed -n 's/^  *"version": *"\([^"]*\)".*/\1/p' "$ROOT/package.json" | head -1)
+  for pkg in pi-leakguard oc-leakguard; do
+    PKGVER=$(sed -n 's/^  *"version": *"\([^"]*\)".*/\1/p' "$ROOT/packages/$pkg/package.json" | head -1)
+    if [ "$PKGVER" != "$ROOTVER" ]; then
+      echo "  STALE  packages/$pkg/package.json is $PKGVER, root is $ROOTVER" >&2
+      stale=$((stale + 1))
+    fi
+  done
+
   if [ "$stale" -eq 0 ]; then
-    echo "core/ copies are in sync"
+    echo "core/ copies are in sync; package versions match $ROOTVER"
     exit 0
   fi
   exit 1
