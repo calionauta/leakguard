@@ -136,6 +136,42 @@ export const CONTENT_VALUE_RE = /(bearer\s+[a-z0-9._~+/=-]{12,}|op:\/\/[^\s"']+)
 export const PEM_RE = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
 
 export const SECRET_KEY_RE = /(^|[^a-z0-9])(authorization|cookie|password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|refresh[_-]?token|id[_-]?token)([^a-z0-9]|$)/i;
+
+/**
+ * A credential key with a VALUE attached, in any of the shapes a command writes:
+ *
+ *   token: abc            YAML / JSON-ish / header-ish
+ *   "token": "abc"        JSON object literal
+ *   --token abc           CLI flag
+ *   --token=abc           CLI flag, joined
+ *   TOKEN=abc             assignment
+ *
+ * SECRET_KEY_RE matches the NAME anywhere, which is the right question for
+ * "does this payload mention a credential" and the wrong one for "does this
+ * command carry a credential off the machine". Measured over this project's own
+ * sessions: 8 of the 8 real blocks in one session were the NAME without a value
+ * -- `grep -iv -E "token|key|secret"`, `echo "field name: token"`,
+ * `grep -rn "invalid token format"`, and `echo NEEDS_PASSWORD` (matched because
+ * `_PASSWORD` ends the word). A bare name is documentation, a filter, or an
+ * error string; it is not a leak.
+ *
+ * The value class excludes a `<` or `>` placeholder and requires at least three
+ * characters that are not shell metacharacters, so `token: <redacted>` and
+ * `token=""` stay clean while `token: 123:AAH...` does not.
+ */
+export const SECRET_KEY_WITH_VALUE_RE = new RegExp(
+  "(?:-{1,2})?" +
+    "(?:authorization|cookie|password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|refresh[_-]?token|id[_-]?token)" +
+    "[\\\"']?\\s*" +
+    // Separators: `:`/`:=`/`=` bind a value directly; a bare space only counts
+    // when the key is dash-prefixed, because `--token VALUE` is a flag while
+    // `token VALUE` is two words of prose.
+    "(?:[:=]|-{1,2}\\S+\\s|(?<=-{1,2}(?:authorization|cookie|password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|refresh[_-]?token|id[_-]?token)[\\\"']?)\\s+)" +
+    "\\s*[\\\"']?" +
+    "(?!<|>)(?![\\\"']?\\s*(?:$|[;,)}\\]]))" +
+    "[A-Za-z0-9._~+/=:-]{3,}",
+  "i"
+);
 export const SECRET_ASSIGNMENT_RE = /(^|\n)\s*[A-Z0-9_]*(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH_?KEY|AUTH_?TOKEN|CONNECTION_?STRING|DSN)[A-Z0-9_]*\s*=\s*[^\s]+/i;
 export const ENV_DUMP_RE = /(^|[;&|\s])(env|printenv|set|export)(\s*(#.*)?$|\s*[;&|>])/;
 export const SENSITIVE_EXPANSION_RE = /\$(\{)?[A-Z0-9_]*(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL)[A-Z0-9_]*(\})?/i;
@@ -194,7 +230,7 @@ export const EXFIL_INVOCATION_RE = new RegExp(
 // --format "{{.Config.Env}}"` was then blocked as network egress carrying a
 // secret. A template field names a property on an object; it is not a file.
 const SENSITIVE_SEGMENT = String.raw`\.(?:env|aws|ssh|gnupg|kube|docker|npmrc|pypirc|netrc|git-credentials|secrets)`;
-const SENSITIVE_BOUNDARY = String.raw`(?=[\s/'"\x60)\]},;:|&>]|$)`;
+const SENSITIVE_BOUNDARY = String.raw`(?=[\s/'"\x60)\]},;:|&>\\]|$)`;
 
 // Credential material that is NAMED, not dotted, so it needs its own alternative.
 //
@@ -214,6 +250,9 @@ const SENSITIVE_NAMED = String.raw`(?:` +
     String.raw`id_(?:rsa|ed25519|ecdsa|dsa)`, // default SSH keys, .pub excluded by the boundary
     String.raw`credentials\.json`,
     String.raw`secrets\.(?:json|ya?ml)`,
+    String.raw`\.security\.ya?ml`, // picoclaw/mercury agent config; the LEADING dot
+    // keeps `.github/workflows/security.yml` readable, which is why this is a
+    // dotted name and not a bare `security.yml` alternative.
     String.raw`service-account\.json`,
     String.raw`\.htpasswd`,
     String.raw`terraform\.tfstate`,
@@ -975,7 +1014,11 @@ export function checkBashExfil(command: string): string | undefined {
     const urlHostIsOutside = urlHost ? !INTERNAL_HOST_RE.test(urlHost) : false;
     const OUTSIDE_NC_RE = new RegExp("\\b(?:nc|netcat|ncat|socat)\\s+(?!localhost|127\\.)\\S+\\s+\\d+", "i");
     const reachesOutside = urlHostIsOutside || OUTSIDE_NC_RE.test(judged);
-    const nameRisk = (SECRET_KEY_RE.test(judged) && !localContainerDispatch) ||
+    // A NAME is not a credential. `grep -iv -E "token|key|secret"` filters a
+    // listing; `echo "field name: token"` prints a word. Neither carries a value,
+    // so neither can leak one. SECRET_KEY_WITH_VALUE_RE is the same key set with
+    // the value attached, which is what actually leaves the machine.
+    const nameRisk = (SECRET_KEY_WITH_VALUE_RE.test(judged) && !localContainerDispatch) ||
                      (localContainerDispatch && reachesOutside);
 
     if (nameRisk || pathRisk) {

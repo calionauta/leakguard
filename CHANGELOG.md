@@ -2,6 +2,76 @@
 
 All notable changes to `leakguard` are documented here.
 
+## [0.13.5] - 2026-12-04
+
+Measured against one real server-administration session, not a synthetic corpus:
+**eight bash commands were blocked and all eight were false positives, while
+three genuine leaks were allowed.** Both halves are now pinned by
+`session-2026-12-04.test.ts`, which replays the actual commands.
+
+### Fixed — a credential NAME was treated as a credential VALUE
+
+`SECRET_KEY_RE` matches a credential name anywhere in a command, and the
+exfiltration rule used it to decide the command carried a credential out. It does
+not. A name is not a value, and the same regex cannot tell them apart:
+
+```
+grep -iv -E "token|key|secret|pass"      a filter, listing keys
+echo "field name: token"                 printing a word
+grep -rn "invalid token format"          searching for an error string
+git config --global credential.helper    printing a config key
+echo NOPASSWD || echo NEEDS_PASSWORD     matched via the `_PASSWORD` tail
+```
+
+Six of the eight blocks were this, plus two more (`jq -r "keys[]"` and a python
+script writing `{"token": "<redacted>"}`). The egress rule now asks the narrower
+question it needed all along — key WITH a value — via `SECRET_KEY_WITH_VALUE_RE`,
+which accepts the four shapes a command actually writes (`token: v`,
+`"token": "v"`, `--token v`, `TOKEN=v`) and refuses a placeholder
+(`token: <redacted>`, `token: ""`).
+
+`SECRET_KEY_RE` is unchanged and still used where "does this payload mention a
+credential" is the right question.
+
+### Fixed — `.security.yml` was protected by no layer at all
+
+Unrelated to the false positives, and the worse half of the finding: the file that
+holds the agent's Telegram bot token matched neither `SENSITIVE_PATH_RE` nor the
+path guard. `cat`, `scp` and any script opening it were all allowed. That is the
+1,347-command corpus's own credential store, readable in three spellings.
+
+Named `\.security\.ya?ml` — keyed on the LEADING dot, so
+`.github/workflows/security.yml` stays readable and a CI workflow is not mistaken
+for a credential store.
+
+### Fixed — a path inside a quoted program was invisible
+
+```
+python3 -c "print(open(\"/home/deploy/.picoclaw/.security.yml\").read())"
+```
+
+The path ends with an escaped quote, and `SENSITIVE_BOUNDARY` did not include a
+backslash, so the boundary never matched. The plain `cat` form of the SAME file
+blocked. One spelling through a program that escapes its quotes was a blind spot;
+`\` is now in the delimiter class.
+
+### Not a false positive — an unverifiable redaction still blocks
+
+`sed "s/token: .*/token: <redacted>/" ~/.picoclaw/.security.yml` over ssh was
+blocked and stays blocked. The replacement text is a placeholder, but the PATTERN
+is a regex, not a proven redaction: it copies any value that fails the match, and
+its output leaves the machine. The same command without the ssh transport is
+allowed, which is the difference between "the path is protected" and "the path is
+leaving". Both directions are asserted.
+
+### Method
+
+The first attempt replaced the path rule with the path guard's `blockedPathReason`
+— which broke four true positives, because that helper only inspected command
+ARGUMENTS and so could not see `< ~/.env` (a redirect) or `-d @file`. The path half
+was reverted; only the name/value half was the actual bug. The seven new tests
+exist because that mistake was invisible until the existing suite caught it.
+
 ## [0.13.4] - 2026-12-04
 
 Gap analysis on 0.13.3 itself. Everything below is a hole that 0.13.3 left open
