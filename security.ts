@@ -17,13 +17,18 @@ import {
   type EngineFinding,
 } from "./engine.js";
 import {
-  COMMAND_WRAPPERS,
   commandWords,
   heredocsFedToShell,
   SHELLS,
-  shellSourceSegments,
+  walkShellSource,
   stripHeredocBodies,
-} from "./shell-lex.js";
+  unwrapWord,
+} from "./core/shell-lex.js";
+// One implementation of "is this an egress invocation" for both hosts. It lives
+// in core/egress.ts and is lexer-based; importing it here rather than keeping a
+// second binding is the whole point of 0.13.4 — two copies of one rule is how
+// the hosts drifted apart in the first place.
+import { hasEgressInvocation } from "./core/egress.js";
 
 export interface PathPattern {
   name: string;
@@ -191,12 +196,38 @@ export const EXFIL_INVOCATION_RE = new RegExp(
 const SENSITIVE_SEGMENT = String.raw`\.(?:env|aws|ssh|gnupg|kube|docker|npmrc|pypirc|netrc|git-credentials|secrets)`;
 const SENSITIVE_BOUNDARY = String.raw`(?=[\s/'"\x60)\]},;:|&>]|$)`;
 
+// Credential material that is NAMED, not dotted, so it needs its own alternative.
+//
+// The segment above only sees dotted stores (.env, .aws, …) plus the `\\.env`
+// case, which left the most important private key on a modern machine invisible:
+// `id_ed25519` did not match while `id_rsa` did. Measured before adding, so this
+// is not speculative: none of these fire anywhere in the 1,347 real commands of
+// the two session corpora.
+//
+// A bare `.key`/`.pem` is deliberately NOT included as a catch-all. `.pem` never
+// fired, but `.key` matches ordinary JavaScript — `row.key`, `event.key` — twice
+// in that corpus. Making every React file look like a credential is exactly the
+// trade this project keeps losing on, so the extensions are enumerated narrowly
+// (`.p12`, `.pfx`, `.jks` keystores) and the default key names are matched whole.
+const SENSITIVE_NAMED = String.raw`(?:` +
+  [
+    String.raw`id_(?:rsa|ed25519|ecdsa|dsa)`, // default SSH keys, .pub excluded by the boundary
+    String.raw`credentials\.json`,
+    String.raw`secrets\.(?:json|ya?ml)`,
+    String.raw`service-account\.json`,
+    String.raw`\.htpasswd`,
+    String.raw`terraform\.tfstate`,
+    String.raw`\.vault-token`,
+    String.raw`[\w-]+\.(?:pem|p12|pfx|jks)`, // a FILE with a key extension
+  ].join("|") +
+  `)`;
+
 // A Go template action (`{{ ... }}`). Inside one, a dotted identifier is a field
 // path on a value, never a filename, so the `.env` alternative must not apply.
 const GO_TEMPLATE_RE = /\{\{[^}]*\}\}/g;
 
 export const SENSITIVE_PATH_RE = new RegExp(
-  `(?:${SENSITIVE_SEGMENT}${SENSITIVE_BOUNDARY}|\\.env(?![\\w-]))`,
+  `(?:${SENSITIVE_SEGMENT}${SENSITIVE_BOUNDARY}|${SENSITIVE_NAMED}${SENSITIVE_BOUNDARY}|\\.env(?![\\w-]))`,
   "i"
 );
 
@@ -606,6 +637,40 @@ function isNamesOnlyCompgen(args: string[]): boolean {
 }
 
 /**
+ * Does this pipeline reduce the dump to a count before printing it?
+ *
+ * `env | wc -l` prints a number, never a value, and the block message tells the
+ * agent to "ask for a count" — so blocking it contradicted the advice and left no
+ * legal move. Only a sink that emits a COUNT of its input qualifies, and only when
+ * it is the last stage, so `env | wc -l | tee x` still blocks. Enumerated rather
+ * than matched loosely: `wc -c` on the whole dump is a size, not a count of lines,
+ * and every other tool here can echo what it was given.
+ */
+function reducesDumpToCount(segment: string): boolean {
+  const pieces = splitUnquotedPipes(segment);
+  if (pieces.length < 2) return false;
+
+  const last = pieces[pieces.length - 1]!;
+  // The sink stage must be a BARE `wc` invocation. Anything else in it might
+  // print the dump regardless of `wc`: `env | (wc -l; env)` printed everything
+  // and `env | wc -l | cat` stacked another stage. Reject shell syntax outright
+  // rather than reason about which combinations stay safe.
+  if (/[;&|<>()`]/.test(last)) return false;
+  if (!/^\s*wc\s/.test(last)) return false;
+
+  const sink = commandWords(last).find((w) => !SHELL_KEYWORDS.has(w.word));
+  if (!sink) return false;
+  const base = sink.word.split("/").pop() ?? sink.word;
+  if (base !== "wc") return false;
+
+  // `-l` is the only operand that counts lines; `-c`/`-m` measure bytes/chars
+  // and `-w` counts words. All of those still describe the dump without
+  // printing it, but only line/word counts are what the message offers, and
+  // keeping the set tiny is what stops this from becoming a hole.
+  return sink.args.some((a) => a === "-l" || a === "-w");
+}
+
+/**
  * Does this shell SOURCE segment print the whole environment?
  *
  * Judged on command position, not on a separator regex, because `|` inside a
@@ -633,16 +698,17 @@ function segmentDumpsEnv(segment: string): boolean {
     let base = (word.split("/").pop() ?? word).toLowerCase();
 
     // Step through command wrappers so `sudo env`, `env env`, `nice env` and
-    // `xargs env` are judged on the command they actually run. The wrapper's own
-    // flag values are skipped: `sudo -u deploy env` must still see `env`.
-    let guard = 0;
-    while (COMMAND_WRAPPERS.has(base) && guard++ < 6) {
-      const next = args.findIndex((a) => !a.startsWith("-") && !isAssignment(a));
-      if (next === -1) break;
-      word = args[next]!;
-      args = args.slice(next + 1);
-      base = (word.split("/").pop() ?? word).toLowerCase();
-    }
+    // `xargs env` are judged on the command they actually run.
+    //
+    // This delegates to the shared unwrapWord rather than keeping a second
+    // copy: the local version skipped flags but NOT their values, so
+    // `sudo -u deploy env` and `timeout 5 env` stepped to `deploy` / `5` and the
+    // dump was never seen. Two implementations of one rule is how the copies
+    // drifted in the first place.
+    const unwrapped = unwrapWord(word, args);
+    word = unwrapped.word;
+    args = unwrapped.args;
+    base = (word.split("/").pop() ?? word).toLowerCase();
 
     if (base === "compgen" && isNamesOnlyCompgen(args)) continue;
 
@@ -775,10 +841,14 @@ function pipesEnvTextIntoShell(segment: string): boolean {
  * outer command plus the argument of `ssh HOST '…'`, `sh -c '…'` and
  * `docker exec C sh -c '…'`.
  *
- * See shell-lex.ts for why quoting alone is the wrong boundary.
+ * See core/shell-lex.ts for why quoting alone is the wrong boundary.
  */
 export function dumpsEnvironment(command: string): boolean {
-  for (const segment of shellSourceSegments(stripHeredocBodies(command))) {
+  const walk = walkShellSource(stripHeredocBodies(command));
+  for (const segment of walk.segments) {
+    // A count of the dump is not the dump. Checked before the dump rule because
+    // `env | wc -l` legitimately contains `env` in command position.
+    if (reducesDumpToCount(segment)) continue;
     if (segmentDumpsEnv(segment)) return true;
     if (pipesEnvTextIntoShell(segment)) return true;
   }
@@ -786,7 +856,10 @@ export function dumpsEnvironment(command: string): boolean {
   for (const body of heredocsFedToShell(command)) {
     if (dumpsEnvironment(body)) return true;
   }
-  return false;
+  // A truncated walk examined only part of the command, so "nothing found" is
+  // not "nothing there". Only a deliberately huge command reaches this; treat it
+  // as a dump rather than let a budget exhaustion read as clean.
+  return walk.exhausted;
 }
 
 export function checkBashExfil(command: string): string | undefined {
@@ -806,7 +879,7 @@ export function checkBashExfil(command: string): string | undefined {
   //
   // The correct boundary is not quoting, it is whether the shell runs the text:
   // a heredoc body is data, an argument to rg is data, but the argument of
-  // `ssh HOST '…'` and `sh -c '…'` is source. shell-lex.ts draws that line; see
+  // `ssh HOST '…'` and `sh -c '…'` is source. core/shell-lex.ts draws that line; see
   // the reasoning there. Both the raw and dequoted spellings are still judged,
   // now restricted to segments a shell executes.
   if (dumpsEnvironment(normalized)) {
@@ -851,7 +924,15 @@ export function checkBashExfil(command: string): string | undefined {
   // An exfil tool must appear as an INVOCATION, not as a word in prose. A commit
   // message, a heredoc and a changelog entry all contain "ssh" and "curl" as
   // ordinary English; `cat > file <<'EOF'` is not a network operation.
-  if (EXFIL_INVOCATION_RE.test(deobfuscatedLower)) {
+  //
+  // Judged by the LEXER, matching the egress rule — see core/egress.ts for the
+  // measurement. The regex ran against a DEQUOTED copy, where a separator inside
+  // a quoted argument is indistinguishable from a real one, so this blocked
+  // `rg -n "start; curl upload" --glob '!.env' docs.md .env.example`: a search for
+  // the words "curl" and "upload" in a doc, next to a path whose NAME contains
+  // `.env`. No network, no secret, blocked. The quoted-text bug 0.13.3 removed
+  // from the env-dump rule had survived here one layer over.
+  if (hasEgressInvocation(command)) {
     // A secret key name, or an env dump, next to a real egress invocation.
     // `set`/`export` alone is not exfiltration: `export` in prose, or exporting
     // an unrelated variable, has no secret in it. Require a key that names a

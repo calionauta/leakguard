@@ -2,6 +2,137 @@
 
 All notable changes to `leakguard` are documented here.
 
+## [0.13.4] - 2026-12-04
+
+Gap analysis on 0.13.3 itself. Everything below is a hole that 0.13.3 left open
+or introduced, found by attacking the fix rather than re-running it.
+
+### Fixed — the same bug survived in the OpenCode host
+
+0.13.3 fixed the env-dump rule in `security.ts` and left `core/egress.ts`
+untouched: `EXFIL_INVOCATION_RE`, `SENSITIVE_PATH_RE` and `ENV_DUMP_RE` had all
+drifted from their `security.ts` counterparts, so the two hosts applied different
+rules to the same command. `core/egress.ts` is what `oc-leakguard` actually runs.
+
+Measured on the same corpus, `checkEgress` blocked 2 commands that 0.13.3 had
+just proven were false positives.
+
+- `EXFIL_INVOCATION_RE` had its wrapper prefix as a standalone alternative, so
+  `sudo ls -la` reported a network invocation and `env | sort` was blocked as
+  "egress combined with an environment dump". The suggestion `grep '^[A-Z_]*='`
+  from the block message itself was blocked by this.
+- Fixing the pattern broke the other direction: `env FOO=1 nc host` and
+  `env -u PATH nc host` stopped being recognised, because no pattern can skip an
+  assignment between the wrapper and the tool. Invocation is now decided by the
+  lexer's `unwrapWord`, which already had to solve that.
+- The two checks now answer different questions explicitly: "does this print
+  secrets" (`checkBashExfil`) and "does this send them out" (`checkEgress`).
+  A dump with no network tool blocks the first and passes the second.
+
+### Fixed — a duplicated wrapper loop skipped the wrong words
+
+`security.ts` kept its own copy of the wrapper-stepping loop, which skipped flags
+but not their values. `sudo -u deploy env`, `sudo -u deploy -g x env` and
+`timeout 5 env` all stepped to the wrong word and the dump went unseen. Both
+hosts now call `unwrapWord`, and `WRAPPER_TAKES_DURATION` teaches it about
+`timeout 5`.
+
+### Fixed — nesting depth was the wrong bound, and a real bypass
+
+The dispatch walk capped recursion at depth 4. Alternating quote types keeps a
+real shell parsing valid source at every level, so each extra level costs an
+attacker about eight characters — six levels of nested `sh -c` around a dump is
+73 characters and evaded detection entirely.
+
+Raising the cap does not help: at 32 the bypass simply moves to 33, at about 270
+characters. The walk is now bounded by total bytes examined (`MAX_SOURCE_BYTES`),
+which is linear in the input however it is nested, and `walkShellSource` reports
+`exhausted`. Both hosts treat exhaustion as suspicious rather than clean, so a
+truncated walk can never read as "nothing found". Measured: realistic commands
+never approach the budget; a 1 MB pathological input is rejected rather than
+scanned.
+
+The DEPTH bound still had to report too: it is only there to keep a pathological
+input off the stack, and it was stopping silently, so 200 nested `eval` levels
+(about 1,400 characters) came back as "no dump found" while 100 levels were
+caught. Both bounds now set `exhausted`, and both hosts fail safe on it.
+
+### Fixed — the dequoted-regex false positive survived on the pi host
+
+0.13.3 fixed this for the env-dump rule but `checkBashExfil` still judged egress
+invocation with `EXFIL_INVOCATION_RE` against a DEQUOTED copy, where a separator
+inside a quoted argument is indistinguishable from a real one. It blocked
+
+```
+rg -n "start; curl upload" --glob '!.env' docs.md .env.example
+```
+
+— a search for the words "curl" and "upload" in a doc, next to a path whose
+NAME contains `.env`. No network, no secret. Both hosts now decide invocation with
+`hasEgressInvocation`, one implementation.
+
+`EXFIL_INVOCATION_RE` remains exported but is no longer consulted by either host.
+The lexer catches every genuine invocation it did, measured on nine hand-built
+shapes and 1,347 real commands, and adds no false positives.
+
+### Fixed — `eval` was invisible to both rules
+
+`eval` runs its arguments as shell source in bare AND quoted form (verified
+against a real shell), so the tool sits in argument position with no `-c` flag to
+mark it. `eval curl x` was reported by neither the egress rule nor the dump
+rule; `eval env` was invisible for the same reason. Both are caught now.
+
+### Fixed — the block message recommended commands it then blocked
+
+Its option 2 tells the agent to ask for "a count, a yes/no, or the key NAMES
+only". Measured against itself, four of those recipes were blocked:
+
+```
+BLOCK  env | wc -l            count of the environment
+BLOCK  printenv | wc -l       same
+BLOCK  env | grep -o '^[A-Z_]*='   names only, live env
+allow  grep -o '^[A-Z_]*=' .env    names only, from a file
+```
+
+A count of the environment is not the environment, so `wc -l` printing a number
+is now allowed as a pipeline's last stage — and only `wc` with `-l`/`-w` on a
+stage carrying no shell syntax. `env | wc -l | tee x`, `| cat`, `> out.txt` and
+`| (wc -l; env)` all still block; each was checked rather than assumed.
+
+The names-only gap is NOT fixed. `env | cut -d= -f1` and
+`env | grep -o '^[A-Z_]*='` remain blocked while their file equivalents are
+allowed, because deciding "this filter prints only the part before `=`" on a
+live stream needs the same per-program reasoning that `isNamesOnlyInspection`
+does for files, and getting it wrong leaks the value. Left as it is, and said out
+loud here rather than implied to be finished: the message's option 2 is accurate
+for a file and overstates what is possible for a live environment.
+
+### Fixed — the default SSH private key was not sensitive material
+
+`SENSITIVE_PATH_RE` matched `.pem` and `.key` but not a key by NAME: `id_rsa`
+was covered by the `.ssh/` segment while `id_ed25519`, the default on every
+modern machine, was not. Widened with the named forms that carry credentials —
+`id_{rsa,ed25519,ecdsa,dsa}`, `credentials.json`, `secrets.{json,yaml}`,
+`service-account.json`, `.htpasswd`, `terraform.tfstate`, `.vault-token` and
+keystore extensions — each measured against both corpora first. All are clean.
+
+A bare `.key`/`.pem` catch-all was rejected on that measurement: `.pem` never
+fired, but `.key` matched ordinary JavaScript (`row.key`, `event.key`) twice in
+1,347 real commands. Turning every React file into a credential is the trade this
+project keeps losing, so only a FILE with a key extension matches.
+
+### Added — `packages/oc-leakguard` had no tests at all
+
+That is why its detectors drifted unnoticed. It now has `egress.test.ts`: 24
+tests pinning the dump/egress split, wrapper forms, quoting, and parity with the
+pi host's rule.
+
+### Changed — one copy of the lexer
+
+`shell-lex.ts` moved to `core/shell-lex.ts`, so `scripts/sync-core.sh` ships it
+to both hosts automatically. It was a root-level file that the sync script did
+not know about, which is how a fix could reach one host and not the other.
+
 ## [0.13.3] - 2026-12-04
 
 Three false-positive classes, measured on two real sessions and fixed at the

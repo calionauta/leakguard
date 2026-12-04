@@ -101,19 +101,42 @@ const SSH_VALUE_FLAGS = new Set([
  * shell reading the heredoc and `env X=1 sh <<EOF` is too.
  *
  * Returns the command that will actually run `args`.
+ *
+ * Exported because the egress check has the same problem a regex cannot solve:
+ * `env FOO=1 nc host` and `env -u PATH nc host` are network invocations, and a
+ * pattern that lists wrapper names before the tool cannot skip the assignments.
  */
-function unwrapWord(word: string, args: string[]): { word: string; args: string[] } {
+export function unwrapWord(word: string, args: string[]): { word: string; args: string[] } {
   let base = basename(word).toLowerCase();
   let curWord = word;
   let curArgs = args;
 
   for (let guard = 0; guard < 6 && COMMAND_WRAPPERS.has(base); guard++) {
-    // Skip wrapper flags; a value-taking flag consumes its next word. `sudo -u
-    // deploy sh` and `env -u X sh` both hide the shell behind `sh`.
+    // Skip wrapper flags, their values, and assignments.
+    //
+    // `sudo -u deploy sh` and `env -u X sh` hide the shell behind `sh`. So does
+    // `timeout 5 sh`, where the operand is a DURATION rather than a flag value —
+    // a wrapper operand list is not uniform, so the duration-shaped bare word is
+    // consumed too. Getting this wrong in either direction is a real miss:
+    // not skipping made `sudo -u deploy env` invisible, and skipping too much
+    // would make `env FOO=1 nc host` look like just `env`.
     let i = 0;
-    while (i < curArgs.length && (curArgs[i]!.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(curArgs[i]!))) {
-      if (curArgs[i]!.startsWith("-") && WRAPPER_VALUE_FLAGS.has(curArgs[i]!)) i++;
-      i++;
+    while (i < curArgs.length) {
+      const a = curArgs[i]!;
+      if (a.startsWith("-")) {
+        i += WRAPPER_VALUE_FLAGS.has(a) ? 2 : 1;
+        continue;
+      }
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) {
+        i += 1;
+        continue;
+      }
+      // A bare duration/quantity operand: `timeout 5 cmd`, `timeout 2.5s cmd`.
+      if (WRAPPER_TAKES_DURATION.has(base) && /^\d+(?:\.\d+)?[smhd]?$/.test(a)) {
+        i += 1;
+        continue;
+      }
+      break;
     }
     if (i >= curArgs.length) break;
     curWord = curArgs[i]!;
@@ -122,6 +145,9 @@ function unwrapWord(word: string, args: string[]): { word: string; args: string[
   }
   return { word: curWord, args: curArgs };
 }
+
+/** Wrappers whose first bare operand is a duration, not the command. */
+const WRAPPER_TAKES_DURATION = new Set(["timeout", "time"]);
 
 /** Wrapper flags whose value is the following word, not a flag of the target. */
 const WRAPPER_VALUE_FLAGS = new Set([
@@ -347,10 +373,53 @@ function basename(word: string): string {
  * (rg, grep, echo, python -c is source but not SHELL source, so it is skipped).
  *
  * Returns the outermost command plus each inner script, recursively.
+ *
+ * BOUNDING THE WALK (a security property, not tidiness)
+ *
+ * Nesting is cheap for an attacker: alternating quote types keeps a real shell
+ * parsing valid source at every level, and each level costs about eight
+ * characters. A DEPTH cap is therefore the wrong bound. Measured: six levels of
+ * nested `sh -c` around a dump is 73 characters and evaded detection entirely
+ * while the cap was 4; raising the cap to 32 only moves the bypass to 33, at
+ * roughly 270 characters.
+ *
+ * What actually bounds an attacker is total work, because each dispatched level
+ * must appear in the input at least once. MAX_SOURCE_BYTES caps the sum of all
+ * segments examined, so the walk can never cost more than a fixed multiple of
+ * the input however it is nested. Exhausting the budget does NOT mean clean:
+ * `walkShellSource` reports it, and callers making a block decision must treat
+ * it as suspicious.
  */
-export function shellSourceSegments(command: string, depth = 0): string[] {
+export const MAX_SOURCE_BYTES = 256 * 1024;
+
+export interface SourceWalk {
+  segments: string[];
+  /**
+   * True when the walk was CUT SHORT, by either bound. The caller must NOT read a
+   * truncated walk as clean: it examined only part of the command.
+   */
+  exhausted: boolean;
+}
+
+/** A page of headroom over any real shell (bash dies far shallower). */
+const MAX_DEPTH = 128;
+
+/** Internal walk, carrying the shared byte budget and the truncation flag. */
+function walk(command: string, depth: number, budget: { bytes: number }, state: { cut: boolean }): string[] {
   const out = [command];
-  if (depth > 4) return out;
+  budget.bytes -= command.length;
+  if (budget.bytes <= 0) {
+    state.cut = true;
+    return out;
+  }
+  // The depth bound exists only to keep a pathological input off the stack. It
+  // must still be REPORTED: a silent stop here made 200 nested `eval` levels
+  // (about 1,400 characters) come back as "no dump found" while 100 levels were
+  // caught. Truncation is not absence.
+  if (depth > MAX_DEPTH) {
+    state.cut = true;
+    return out;
+  }
 
   for (const { word, args } of commandWords(command)) {
     const base = basename(word);
@@ -373,14 +442,26 @@ export function shellSourceSegments(command: string, depth = 0): string[] {
       if (hostIdx === -1) continue;
       // Everything after the host is the remote command, however it was split.
       const remote = args.slice(hostIdx + 1).join(" ");
-      if (remote !== "") out.push(...shellSourceSegments(remote, depth + 1));
+      if (remote !== "") out.push(...walk(remote, depth + 1, budget, state));
       continue;
     }
 
     if (SHELLS.has(base)) {
       const cIdx = args.findIndex((a) => /^-[a-z]*c[a-z]*$/.test(a));
       if (cIdx === -1 || cIdx + 1 >= args.length) continue;
-      out.push(...shellSourceSegments(args.slice(cIdx + 1).join(" "), depth + 1));
+      out.push(...walk(args.slice(cIdx + 1).join(" "), depth + 1, budget, state));
+      continue;
+    }
+
+    // `eval` runs its arguments as shell source, whatever quoting they arrived
+    // in: measured, `eval curl x` and `eval 'curl x'` both execute curl, and
+    // `eval $CMD` executes whatever the variable holds. Without this branch
+    // `eval curl x` was reported by neither the egress rule nor the dump rule,
+    // because the tool sits in argument position and no `-c` flag marks it.
+    // `eval env` dumps, and it was invisible for the same reason.
+    if (base === "eval") {
+      const script = args.join(" ");
+      if (script !== "") out.push(...walk(script, depth + 1, budget, state));
       continue;
     }
 
@@ -396,11 +477,31 @@ export function shellSourceSegments(command: string, depth = 0): string[] {
       const rest = args.slice(shIdx + 1);
       const cIdx = rest.findIndex((a) => /^-[a-z]*c[a-z]*$/.test(a));
       if (cIdx === -1 || cIdx + 1 >= rest.length) continue;
-      out.push(...shellSourceSegments(rest.slice(cIdx + 1).join(" "), depth + 1));
+      out.push(...walk(rest.slice(cIdx + 1).join(" "), depth + 1, budget, state));
       continue;
     }
   }
   return out;
+}
+
+/**
+ * Every string a shell will execute, outermost first, plus whether the walk was
+ * cut short.
+ *
+ * Callers that decide block-vs-allow MUST honour `exhausted`: a walk that ran out
+ * of budget examined only part of the command, so "nothing found" is not "nothing
+ * there".
+ */
+export function walkShellSource(command: string): SourceWalk {
+  const budget = { bytes: MAX_SOURCE_BYTES };
+  const state = { cut: false };
+  const segments = walk(command, 0, budget, state);
+  return { segments, exhausted: state.cut || budget.bytes <= 0 };
+}
+
+/** Backwards-compatible view: the segments only. */
+export function shellSourceSegments(command: string): string[] {
+  return walk(command, 0, { bytes: MAX_SOURCE_BYTES }, { cut: false });
 }
 
 /**
