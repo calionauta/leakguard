@@ -97,8 +97,8 @@ When a layer fires, here's what happens:
 | Path protection (read/write/delete) | BLOCK (confirm) | Access to `.env`, `~/.ssh`, `/etc/shadow`, etc. | Low — patterns are specific file names | Medium — custom secret paths need manual config |
 | Secret redaction (output) | REDACT | anything the betterleaks engine reports (471 rules) plus two residual shapes | Low -- engine rules carry context, entropy and stopword filters | Medium -- a credential shape with no upstream rule |
 | Symlink guard | BLOCK | Symlink bypass to a sensitive file | Very low | Low — `realpathSync` resolves before checking |
-| Obfuscation (NFKC/control chars) | BLOCK | Homoglyph / zero-width bypass in commands | Low — normal whitespace is allowed | Low — only rejects clear variance |
-| Shell exfil (env-dump, expansion, smuggle, discovery+secret) | BLOCK (confirm) | `env`, `$TOKEN`, `base64 \| curl`, `nmap`+secret | Low | Medium — arbitrarily obfuscated pipelines |
+| Obfuscation (NFKC/control chars) | BLOCK | Homoglyph / zero-width bypass in commands | Low — typography (`…`, NBSP), quotes, dashes and CJK punctuation are allowed | Low — blocks any NFKC form that produces ASCII alphanumerics or a fullwidth ASCII form |
+| Shell exfil (env-dump, expansion, smuggle, discovery+secret) | BLOCK (confirm) | `env`, `$TOKEN`, `base64 \| curl`, `nmap`+secret | Low — judged on shell **source**: quoted patterns, help text and heredoc bodies are data, and `set -o` / `printenv NAME` / `env FOO=1 cmd` are allowed | Medium — arbitrarily obfuscated pipelines |
 | Egress DLP | BLOCK (confirm) | `curl -u user:pass`, credentialed URLs, secret headers | Low — only fires on clear creds in egress | Medium — encoded/obfuscated payloads |
 | Universal word scan | BLOCK (confirm) | `sudo chmod`, `dd`, `shred` as arguments | Low — only critical utils | Low | 
 | Write/edit payload scan | BLOCK (confirm) | Secret material in write body | Low | Medium — novel formats |

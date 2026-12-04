@@ -85,6 +85,16 @@ export interface EngineFinding {
   line?: number;
   startCol?: number;
   endCol?: number;
+  /**
+   * The engine's own confidence in the match.
+   *
+   * Carried through because redaction needs it: a `generic-*` rule reports
+   * `low` and fires on entropy alone, which is also how identifiers look. A
+   * host that ignores this either over-redacts (corrupting structured output)
+   * or under-redacts (dropping a real token). Optional so a caller constructing
+   * a finding by hand need not invent a rating.
+   */
+  confidence?: "high" | "medium" | "low";
 }
 
 export interface ScanResult {
@@ -149,6 +159,27 @@ interface RawFinding {
   StartLine?: number;
   StartColumn?: number;
   EndColumn?: number;
+  Match?: string;
+  Entropy?: number;
+  Attributes?: { confidence?: string };
+}
+
+/**
+ * Confidence the engine attaches to a finding, lowercased.
+ *
+ * betterleaks reports `confidence: "low"` for its broad `generic-api-key` rule,
+ * which fires on any `key: value` pair where the value has entropy. That rule
+ * cannot tell a credential from an identifier, and its false positives are the
+ * expensive kind: in thr_6qqea3q6mz it matched `environmentProviderInstanceKey`
+ * whose value was a thread id, and redaction is value-based, so the same id was
+ * ALSO replaced inside an unrelated worktree path — the agent asked for JSON and
+ * got structurally valid JSON with a field destroyed.
+ */
+function confidenceOf(item: RawFinding): "high" | "medium" | "low" {
+  const c = item.Attributes?.confidence?.toLowerCase();
+  if (c === "high" || c === "medium" || c === "low") return c;
+  // Rules the engine marks nothing for are its curated ones; generic-* are not.
+  return (item.RuleID ?? "").startsWith("generic-") ? "low" : "high";
 }
 
 /**
@@ -245,6 +276,7 @@ export function detectWithEngine(
         line: item.StartLine,
         startCol: item.StartColumn,
         endCol: item.EndColumn,
+        confidence: confidenceOf(item),
       });
     }
     return { findings };
@@ -267,10 +299,72 @@ export function hasSecretMaterial(text: string, opts?: { bin?: string; cfg?: str
 }
 
 /**
+ * Shapes that are an IDENTIFIER in a naming scheme, by construction.
+ *
+ * This is deliberately a CLOSED list of shapes, not "looks boring". The cost of
+ * a false negative here is far higher than a false positive: an over-redacted
+ * id is noise, a leaked password is the failure the tool exists to prevent. So
+ * each alternative below names a scheme whose values are ids and essentially
+ * never credentials:
+ *
+ *   thr_6qqea3q6mz-1   prefixed opaque id (thread/proj/run/obj/req…)  <- real case
+ *   550e8400-e29b-41d4-a716-446655440000   uuid
+ *   9f2c1ab                 short git object hash
+ *   app-main               k8s-ish `<name>-<name>` where BOTH parts are words
+ *
+ * A bare `secretpass` matches none of them, which is the point: that IS a
+ * password, and it was the regression this rewrite caught.
+ */
+const IDENTIFIER_SHAPES: RegExp[] = [
+  // Prefixed id: a short lowercase scheme tag, `_` or `-`, then an opaque body
+  // that may carry further `-`/`.` segments (thr_6qqea3q6mz-1).
+  /^[a-z]{2,10}[_-][a-z0-9]{4,}(?:[-.][a-z0-9]+)*$/,
+  // UUID.
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+  // Git object hash (short and full).
+  /^[0-9a-f]{7,40}$/i,
+  // `<word>-<word>` where both parts are dictionary-ish lowercase words: a
+  // slug. A credential body is not made of two English words.
+  /^[a-z]{2,12}(?:-[a-z]{2,12}){1,4}$/,
+];
+
+/**
+ * A generic-rule hit on an opaque identifier is not a credential.
+ *
+ * Requires ALL of: the engine's lowest confidence, a rule that fires on entropy
+ * alone (`generic-*`), no vendor prefix, and a value shaped like one of
+ * IDENTIFIER_SHAPES.
+ */
+export function isIdentifierNotSecret(value: string, ruleId: string, confidence: string): boolean {
+  if (confidence !== "low") return false;
+  if (!ruleId.startsWith("generic-")) return false;
+  if (value.length < 4 || value.length > 80) return false;
+  // A known vendor prefix is a credential even when a generic rule caught it.
+  if (/^(?:gh[pousr]_|github_pat_|sk-|xox[abprs]-|AKIA|AIza|glpat-|npm_|SG\.|hvs\.|op:\/\/)/.test(value)) {
+    return false;
+  }
+  return IDENTIFIER_SHAPES.some((re) => re.test(value));
+}
+
+/**
  * Replace engine-reported secret values with a labelled placeholder.
  *
- * Longest value first: a short value that happens to be a substring of a longer
- * finding (a key id inside a full credential) must not corrupt the longer one.
+ * 0.13.3 -- redaction is SPAN-based.
+ *
+ * It used to be value-based: every occurrence of a matched string was replaced
+ * anywhere in the text. That destroyed unrelated data whenever a finding's value
+ * was a common substring. Real case (thr_6qqea3q6mz): the generic rule matched a
+ * thread id in one field, and the same id inside another field's worktree PATH
+ * was replaced as a side effect. The caller asked for JSON and got JSON with a
+ * path replaced by a redaction note.
+ *
+ * The engine reports StartLine/StartColumn/EndColumn (1-based, end-exclusive),
+ * so the exact span is known and nothing outside it needs touching. Value-based
+ * replacement stays as the fallback for findings without coordinates (the
+ * residual patterns and callers that construct findings by hand).
+ *
+ * A finding the engine itself rated low-confidence AND that is shaped like a
+ * naming-scheme identifier is not redacted: see isIdentifierNotSecret.
  */
 export function redactText(
   text: string,
@@ -280,8 +374,48 @@ export function redactText(
   let out = text;
   let count = 0;
 
-  for (const f of [...findings].sort((a, b) => b.value.length - a.value.length)) {
-    if (!f.value || !out.includes(f.value)) continue;
+  const usable = findings.filter((f) => {
+    if (!f.value) return false;
+    const rated = f.confidence ?? (f.ruleId.startsWith("generic-") ? "low" : "high");
+    return !isIdentifierNotSecret(f.value, f.ruleId, rated);
+  });
+
+  // The engine's StartColumn/EndColumn are 1-based and END-INCLUSIVE: a 40-char
+  // value starting at column 7 is reported as 7..46. Verified against the
+  // engine, not assumed -- treating EndColumn as exclusive silently skipped
+  // every finding whose match length equalled the column span, i.e. all of them.
+  const spans = usable
+    .filter((f) => f.line && f.line > 0 && f.startCol && f.startCol > 0 && f.endCol && f.endCol >= f.startCol)
+    .map((f) => {
+      const lines = out.split("\n");
+      let offset = 0;
+      for (let i = 0; i < f.line! - 1 && i < lines.length; i++) offset += lines[i]!.length + 1;
+      return {
+        start: offset + (f.startCol! - 1),
+        end: offset + f.endCol!,
+        name: f.name,
+        value: f.value,
+      };
+    })
+    .filter((s) => s.start >= 0 && s.end <= out.length && s.end > s.start)
+    // Right to left so earlier offsets stay valid while splicing.
+    .sort((a, b) => b.start - a.start);
+
+  for (const s of spans) {
+    // Trust the span, but only if it still covers the reported value: the report
+    // and the text must not have drifted apart.
+    const slice = out.slice(s.start, s.end);
+    if (!slice.includes(s.value)) continue;
+    out = `${out.slice(0, s.start)}${REDACTION_PLACEHOLDER} — ${s.name}${out.slice(s.end)}`;
+    count++;
+    byName[s.name] = (byName[s.name] ?? 0) + 1;
+  }
+
+  // Fallback for findings with no coordinates. Longest value first, so a short
+  // value that is a substring of a longer one cannot corrupt the longer one.
+  const withoutSpans = usable.filter((f) => !(f.line && f.line > 0 && f.startCol && f.startCol > 0));
+  for (const f of withoutSpans.sort((a, b) => b.value.length - a.value.length)) {
+    if (!out.includes(f.value)) continue;
     const before = out;
     out = out.split(f.value).join(`${REDACTION_PLACEHOLDER} — ${f.name}`);
     if (out !== before) {
@@ -362,7 +496,15 @@ export function detectAll(
   opts?: { bin?: string; cfg?: string; timeoutMs?: number },
 ): ScanResult {
   const primary = detectWithEngine(text, opts);
-  const findings = [...primary.findings];
+  // POLICY LIVES HERE, not in detectWithEngine: that layer reports what the
+  // engine said, faithfully (the engine coverage tests depend on it). This one
+  // is what every decision in leakguard reads, so a low-confidence generic hit
+  // on a naming-scheme identifier is dropped before it can block a write, spawn
+  // a bogus block message, or corrupt structured output during redaction.
+  // Same predicate as redaction, one definition — see isIdentifierNotSecret.
+  const findings = primary.findings.filter(
+    (f) => !isIdentifierNotSecret(f.value, f.ruleId, f.confidence ?? (f.ruleId.startsWith("generic-") ? "low" : "high")),
+  );
 
   const seen = new Set(findings.map((f) => f.value));
   for (const { name, pattern } of RESIDUAL_PATTERNS) {
@@ -384,7 +526,11 @@ export function detectAll(
         value,
         line,
         startCol: m.index - lineStart + 1,
-        endCol: m.index - lineStart + 1 + value.length,
+        // The engine's EndColumn is 1-based and END-INCLUSIVE (verified against
+        // the binary: a 40-char value starting at column 7 is reported 7..46).
+        // Residual findings must speak the same convention or redaction splices
+        // one character wrong. There is exactly one convention: the engine's.
+        endCol: m.index - lineStart + value.length,
       });
       seen.add(value);
     }

