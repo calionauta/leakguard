@@ -1,11 +1,11 @@
 {
   "name": "leakguard",
-  "version": "0.13.5",
+  "version": "0.13.6",
   "description": "Secret-exposure seatbelt for AI coding agents. One detection engine (betterleaks), two hosts: pi.dev and OpenCode.",
   "main": "./packages/oc-leakguard/index.ts",
   "type": "module",
   "scripts": {
-    "test": "tsx --test security.test.ts exfil-0.13.2.test.ts sensitive-path.test.ts context.test.ts llm-hints.test.ts coverage.test.ts shape.test.ts engine.test.ts session-2026-12-04.test.ts redproof.test.ts adversarial.test.ts packages/oc-leakguard/egress.test.ts",
+    "test": "tsx --test security.test.ts exfil-0.13.2.test.ts sensitive-path.test.ts context.test.ts llm-hints.test.ts coverage.test.ts shape.test.ts engine.test.ts session-2026-12-06.test.ts session-2026-12-04.test.ts redproof.test.ts adversarial.test.ts packages/oc-leakguard/egress.test.ts",
     "typecheck": "tsc --noEmit && tsc --noEmit --skipLibCheck --target es2022 --moduleResolution bundler --module esnext packages/oc-leakguard/index.ts",
     "ensure-engine": "sh scripts/ensure-engine.sh",
     "test:core-sync": "scripts/sync-core.sh --check"

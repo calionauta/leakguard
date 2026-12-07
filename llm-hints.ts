@@ -59,7 +59,31 @@ export function remedyFor(pattern?: string): string {
   // nothing was read, and the usual reason is a shell rc / env file that the
   // command merely named.
   if (p.includes("sensitive file") || p.includes("sensitive path")) {
-    return "Nothing was read, so no credential was exposed. Name the file without opening it (paths in a listing, a count, a yes/no check), or ask the human for the specific non-secret values you need.";
+    return "Nothing was read, so no credential was exposed. Name the file without opening it — `ls -l`, `stat`, `wc -l`, `test -f`, `git ls-files` and `grep -o '^[A-Z_]*='` all pass this check — or ask the human for the specific non-secret values you need.";
+  }
+  if (p.includes("environment dump")) {
+    return "A full environment dump prints every value at once. Ask for the NAMES instead (`env | cut -d= -f1`), or test a single variable's presence rather than its value.";
+  }
+  if (p.includes("environment variable")) {
+    return "Expanding a credential variable moves its value into the command. Reference the variable by NAME, or let the tool that needs it read it from the environment itself.";
+  }
+  if (p.includes("encoder")) {
+    return "Encoding a secret does not protect it — base64/xxd/openssl on a credential is a transfer, not a transform. Drop the pipeline, or encode a non-secret file.";
+  }
+  if (p.includes("exfiltration with credential")) {
+    return "This reads or carries a credential toward a network destination. Nothing was sent. Establish what you need without the credential: query metadata, a count, or the key NAMES, or ask the human to run the transfer.";
+  }
+  if (p.includes("obfuscated")) {
+    return "The command hides its own text (escapes, control characters, encoding). Rewrite it as plain text with the real paths so the intent is visible; obfuscation is exactly what this check exists to stop.";
+  }
+  if (p.includes("tainted")) {
+    return "This payload carries content read earlier from a sensitive path. Summarise or transform it in place instead of copying it, or ask the human.";
+  }
+  if (p.includes("critical system utility")) {
+    return "This utility can overwrite a device or a system file. Use a path-scoped alternative, or ask the human to run it deliberately.";
+  }
+  if (p.includes("permission change")) {
+    return "A permission change this broad can lock out the owner or open the file to everyone. Narrow it to one path and a minimal mode.";
   }
   if (p.includes("private key") || p.includes("pem")) {
     return "Do not print, copy, or transcribe key material. Reference the file by path and let the human use it where it belongs.";
@@ -82,25 +106,91 @@ export function remedyFor(pattern?: string): string {
 }
 
 /**
+ * Map a detector's reason string to the pattern FAMILY that `remedyFor` keys
+ * on, plus a human-readable location.
+ *
+ * Why this exists: the two bash block sites built their `BlockContext` without a
+ * `pattern`, so `remedyFor(undefined)` returned the generic fallback — "treat the
+ * value as live, do not print it" — for commands where NOTHING had been read
+ * (`ls /etc/sudoers.d/`, `scp file.py`, a `git commit`). Measured over one real
+ * session: 76 of 83 blocks got advice that did not address what was blocked. The
+ * detector already knows which rule fired; this is the missing translation.
+ *
+ * Every branch corresponds to a `return` in security.ts. A new detector reason
+ * that is not classified here falls back to `blocked command`, which still names
+ * a pattern instead of leaving the field undefined.
+ */
+export function classifyBashBlock(reason: string): { pattern: string; location: string } {
+  const r = reason.toLowerCase();
+
+  // Exfiltration layer.
+  if (r.includes("environment variable names")) {
+    return { pattern: "sensitive environment variable", location: "command argument" };
+  }
+  if (r.includes("dump environment")) {
+    return { pattern: "environment dump", location: "command argument" };
+  }
+  if (r.includes("transform or smuggle")) {
+    return { pattern: "secret through an encoder", location: "command argument" };
+  }
+  if (r.includes("secret-bearing http header") || r.includes("bearer")) {
+    return { pattern: "egress with credential", location: "egress with credential" };
+  }
+  if (r.includes("network discovery") || r.includes("exfiltrat")) {
+    return { pattern: "exfiltration with credential", location: "command argument" };
+  }
+
+  // Command-scan layer. Path first: it is by far the most common, and the
+  // path remedy ("nothing was read") is the one that unblocks the task.
+  if (r.includes("protected path") || r.includes("read or transform sensitive")) {
+    return { pattern: "sensitive file", location: "command argument" };
+  }
+  if (r.includes("critical system utility")) {
+    return { pattern: "critical system utility", location: "command argument" };
+  }
+  if (r.includes("secret-looking material")) {
+    return { pattern: "secret assignment (KEY=value)", location: "command argument" };
+  }
+  if (r.includes("world-writable") || r.includes("privilege escalation") || r.includes("recursively")) {
+    return { pattern: "permission change", location: "command argument" };
+  }
+  return { pattern: "blocked command", location: "command argument" };
+}
+
+/**
  * The remedies a model can actually take. Listed in the order a model should
  * try them, because models otherwise jump straight to the most destructive
  * option (rewriting the whole file) or to the loop that never converges
  * (re-sending the same call with cosmetic changes).
+ *
+ * `unlockable` is for blocks that no human command can wave through for this one
+ * call. `/leakguard allow-once` only skips REDACTION of an already-produced
+ * tool_result; it does not let a tool call proceed. Offering it as the escape
+ * hatch for a blocked `write` promised a lever that does not exist.
  */
-export function escapeHatches(): string {
-  return [
-    "Options, cheapest first:",
-    "  1. Do not need the value — proceed without it. Most tasks do not need the",
-    "     secret itself, only proof that it exists or that the shape is right.",
-    "  2. Need to know it exists or its shape — ask for a count, a yes/no, or the",
-    "     key NAMES only (e.g. `grep -o '^[A-Z_]*=' file` reads names, not values).",
-    "  3. Need the actual value — stop and ask the human. They can run",
-    "     `/leakguard allow-once` for this single call.",
+export function escapeHatches(unlockable = false): string {
+  const lines = [
+    "What to do — cheapest first:",
+    "  1. Drop the value. Most tasks need proof it exists, not the secret.",
+    "  2. Need a count, a yes/no, or the key NAMES? These pass, not just advised:",
+    "     ls -l F   stat -c '%a' F   wc -l F   test -f F   git ls-files F",
+    "     grep -o '^[A-Z_]*=' F",
+  ];
+  if (unlockable) {
+    lines.push(
+      "  3. Need the value itself? Only a mode change (`/leakguard mode basic`) or the",
+      "     confirm prompt releases a blocked tool call. `/leakguard allow-once` does",
+      "     NOT: it passes one already-redacted OUTPUT through, so retrying cannot help."
+    );
+  } else {
+    lines.push("  3. Need the value itself? The human must change the mode or allow it.");
+  }
+  lines.push(
     "",
-    "Note: retrying with different quoting, escapes, variable indirection, base64, or",
-    `\`${REDACTION_PLACEHOLDER}\` will not help. The check is on the VALUE, not the`,
-    "syntax, so every variant lands on the same block and costs a turn.",
-  ].join("\n");
+    `Rewording, escaping, encoding or re-sending \`${REDACTION_PLACEHOLDER}\` lands on the`,
+    "same block: the check is on the VALUE, so the retry only costs a turn."
+  );
+  return lines.join("\n");
 }
 
 /**
@@ -128,7 +218,9 @@ export function blockMessage(ctx: BlockContext): string {
   if ((ctx.attempts ?? 0) >= REPEAT_BLOCK_THRESHOLD) {
     parts.push("", repeatWarning(ctx.attempts ?? 0, ctx));
   }
-  parts.push("", remedyFor(ctx.pattern), "", escapeHatches());
+  // A tool_call block cannot be waved through per-call; only a mode change or
+  // the confirm prompt releases it. Say so, instead of advertising allow-once.
+  parts.push("", remedyFor(ctx.pattern), "", escapeHatches(true));
   return parts.join("\n");
 }
 

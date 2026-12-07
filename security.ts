@@ -18,6 +18,7 @@ import {
 } from "./engine.js";
 import {
   commandWords,
+  shellSourceSegments,
   heredocsFedToShell,
   SHELLS,
   walkShellSource,
@@ -159,20 +160,165 @@ export const SECRET_KEY_RE = /(^|[^a-z0-9])(authorization|cookie|password|passwd
  * characters that are not shell metacharacters, so `token: <redacted>` and
  * `token=""` stay clean while `token: 123:AAH...` does not.
  */
+/**
+ * The key set shared by the name-with-value rule and by the exfil name check.
+ * One definition so a key added here cannot be visible to one rule and not the
+ * other — that drift is how `secret` came to match a bare word.
+ */
+const CREDENTIAL_KEY = "(?:authorization|cookie|password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|refresh[_-]?token|id[_-]?token)";
+
+/**
+ * A value that is a PLACEHOLDER, an EXPRESSION, or a bare word of prose — never
+ * a credential. The rule above is a shape test; these are the shapes that look
+ * like a shape but carry nothing.
+ *
+ * `dummy`, `present`, `enabled`, `your-key-here`, `<redacted>` and `%s` are all
+ * things a human or a script writes INSTEAD of a secret. Treating them as one
+ * is what made `echo "secret-tool: present"` a block: the bare-word separator
+ * turned a hyphenated noun into a key/value pair.
+ */
+export const PLACEHOLDER_VALUE_RE = /^(?:dummy|placeholder|example|sample|changeme|change[-_]?me|present|enabled|disabled|unset|empty|true|false|none|null|redacted|string|value|todo|tbd|secret|xxx+|your[-_]|my[-_]|<|>|%|\$|\{\{)/i;
+
+/**
+ * Placeholders that a human writes to fill in LATER, as opposed to a word that
+ * merely resembles a value. Suffix-based because the prefix varies
+ * (`your-key-here`, `api-key-goes-here`, `token-here`).
+ */
+export const PLACEHOLDER_SUFFIX_RE = /[-_](?:here|goes[-_]here|placeholder|redacted)$/i;
+
+/** True when `value` is a placeholder rather than a credential. */
+export function isPlaceholderValue(value: string): boolean {
+  return PLACEHOLDER_VALUE_RE.test(value) || PLACEHOLDER_SUFFIX_RE.test(value);
+}
+
+/**
+ * Type annotations that a name can be bound to in a declaration or a docstring.
+ *
+ * `token: str` and `TOKEN: Optional[str]` are a SCHEMA, not a credential, and a
+ * type name is not a literal value. Kept apart from PLACEHOLDER_VALUE_RE so the
+ * two reasons stay readable: a placeholder says "fill me in", a type says "this
+ * is a declaration".
+ */
+export const TYPE_ANNOTATION_RE = /^(?:str|int|float|bool|bytes|string|number|boolean|any|object|dict|list|array|map|unknown|never|void|optional|union|literal|\[|\{|<)[\w\[\]{}(), |.:>]*$/i;
+
+/**
+ * The literal class for a bare-space value (`--token X`).
+ *
+ * A space-separated operand stops at the first `:`, because `:` inside a
+ * prose phrase is punctuation, not part of a token. This is what keeps
+ * `token:str` and `secret-tool: present` clean without needing to enumerate
+ * every noun a human might write.
+ */
+const BARE_VALUE = "[A-Za-z0-9._~+/=-]{3,}";
+
+/** A value bound by `:`/`=` may contain `:` (Telegram bot tokens look like `123:AAH…`). */
+const BOUND_VALUE = "[A-Za-z0-9._~+/=:-]{3,}";
+
 export const SECRET_KEY_WITH_VALUE_RE = new RegExp(
   "(?:-{1,2})?" +
-    "(?:authorization|cookie|password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|refresh[_-]?token|id[_-]?token)" +
+    CREDENTIAL_KEY +
     "[\\\"']?\\s*" +
     // Separators: `:`/`:=`/`=` bind a value directly; a bare space only counts
     // when the key is dash-prefixed, because `--token VALUE` is a flag while
     // `token VALUE` is two words of prose.
-    "(?:[:=]|-{1,2}\\S+\\s|(?<=-{1,2}(?:authorization|cookie|password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|refresh[_-]?token|id[_-]?token)[\\\"']?)\\s+)" +
+    //
+    // The bare-space case used to also accept an arbitrary `-{1,2}\S+\s`
+    // separator, which made `secret-tool: present` parse as key `secret` +
+    // separator `-tool: ` + value `present`. A hyphenated NOUN is not a flag, so
+    // that alternative is gone: only a dash-prefixed KEY binds by space.
+    "(?:[:=]" +
+    "|(?<=-{1,2}" +
+    CREDENTIAL_KEY +
+    "[\\\"']?)\\s+)" +
     "\\s*[\\\"']?" +
     "(?!<|>)(?![\\\"']?\\s*(?:$|[;,)}\\]]))" +
-    "[A-Za-z0-9._~+/=:-]{3,}",
+    "(" +
+    BOUND_VALUE +
+    "|" +
+    BARE_VALUE +
+    ")",
   "i"
 );
-export const SECRET_ASSIGNMENT_RE = /(^|\n)\s*[A-Z0-9_]*(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH_?KEY|AUTH_?TOKEN|CONNECTION_?STRING|DSN)[A-Z0-9_]*\s*=\s*[^\s]+/i;
+
+/**
+ * True when a name-with-value match carries a VALUE, not a placeholder.
+ *
+ * The regex answers "does this look like name = something". It cannot answer
+ * "is that something a credential", and answering both with one expression is
+ * what blocked `echo "secret-tool: present"` and `token: dummy`.
+ */
+export function hasNamedSecretValue(text: string): boolean {
+  const re = new RegExp(SECRET_KEY_WITH_VALUE_RE.source, "gi");
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const value = (m[1] ?? "").replace(/^["']|["']$/g, "");
+    if (value.length < 3) continue;
+    if (isPlaceholderValue(value)) continue;
+    if (TYPE_ANNOTATION_RE.test(value)) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * A KEY=value assignment whose value is a LITERAL, not an expression.
+ *
+ * `TOKEN_K = "to" + "ken"` is not a credential. The value is a concatenation,
+ * which is how a model writes a placeholder that dodges a shape test — and
+ * blocking it teaches obfuscation, the exact behaviour this extension exists to
+ * prevent. Same for `f"{prefix}abc"`, `os.getenv(...)`, `%s` templates and
+ * `your-key-here`.
+ */
+export const SECRET_ASSIGNMENT_RE = /(^|\n)[ \t]*[A-Z0-9_]*(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH_?KEY|AUTH_?TOKEN|CONNECTION_?STRING|DSN)[A-Z0-9_]*[ \t]*=[ \t]*([^\n]+)/i;
+
+/**
+ * Judge the text to the right of a credential `=` on one line.
+ *
+ * Exported because three layers ask the same question — the command layer, the
+ * content layer, and the shape reporter — and they must agree; when they did
+ * not, the model was told "secret assignment" about a concatenation.
+ */
+export function assignmentValueIsSecret(rhs: string): boolean {
+  // A trailing comment is not part of the value.
+  const code = rhs.replace(/\s+#.*$/, "").trim();
+  if (code === "") return false;
+
+  // 1. Quoted literal: the quote CLOSES on this token and the inside carries no
+  //    quote of its own. `"abc123"` is a literal; `"to" + "ken"` is a
+  //    concatenation, where an earlier version happily matched from the first
+  //    quote to the LAST one and read the whole expression as one string.
+  const quoted = /^(["'])([^"']*)\1\s*(?:$|[;#]|,|\))/.exec(code);
+  if (quoted) return !isPlaceholderValue(quoted[2]!) && quoted[2]!.length >= 3;
+
+  // 2. A concatenation, call, template, keypath or format placeholder on the
+  //    right-hand side means the literal credential is not in this text.
+  if (/\+|\(|\[|\$|%s|%d|\{|\}|f["']|r["']/.test(code)) return false;
+
+  const first = (code.split(/\s+/)[0] ?? "").replace(/^["']|["']$/g, "");
+  if (first.length < 3) return false;
+
+  // 3. A placeholder is never a credential.
+  if (isPlaceholderValue(first) || TYPE_ANNOTATION_RE.test(first)) return false;
+
+  // 4. Dotted or bare identifier = a REFERENCE, not a literal (`TOKEN =
+  //    self.token`, `TOKEN = config`). Identifier means LETTERS: a run with a
+  //    digit in it is a literal that merely looks like a word
+  //    (`abc123def456`), which is exactly the base32/hex shape a secret has.
+  if (/^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z0-9_.]+$/.test(first)) return false;
+  if (/^[a-z][a-z_]*$/.test(first)) return false;
+
+  return true;
+}
+
+/** True when `text` contains at least one KEY=literal-secret assignment. */
+export function isSecretAssignment(text: string): boolean {
+  const re = new RegExp(SECRET_ASSIGNMENT_RE.source, "gi");
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (assignmentValueIsSecret(m[3] ?? "")) return true;
+  }
+  return false;
+}
 export const ENV_DUMP_RE = /(^|[;&|\s])(env|printenv|set|export)(\s*(#.*)?$|\s*[;&|>])/;
 export const SENSITIVE_EXPANSION_RE = /\$(\{)?[A-Z0-9_]*(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL)[A-Z0-9_]*(\})?/i;
 export const SUSPICIOUS_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u2028-\u202e\ufeff\u2060-\u2069]/;
@@ -512,7 +658,7 @@ export function describeSecretMatch(text: string): string | undefined {
   const { findings } = detectAll(text);
   if (findings.length > 0) return findings[0]!.name;
   if (PEM_RE.test(text)) return "Private Key Block";
-  if (SECRET_ASSIGNMENT_RE.test(text)) return "secret assignment (KEY=value)";
+  if (isSecretAssignment(text)) return "secret assignment (KEY=value)";
   return undefined;
 }
 
@@ -537,7 +683,7 @@ export function locateSecretMatch(text: string): string | undefined {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     if (line.trim().length === 0) continue;
-    if (!PEM_RE.test(line) && !SECRET_ASSIGNMENT_RE.test(line)) continue;
+    if (!PEM_RE.test(line) && !isSecretAssignment(line)) continue;
     return `line ${i + 1}: ${line.trim().slice(0, 120)}`;
   }
   return undefined;
@@ -989,7 +1135,33 @@ export function checkBashExfil(command: string): string | undefined {
     const judged = withoutGoTemplates(command);
     if (isNamesOnlyInspection(command)) return undefined;
 
-    const pathRisk = SENSITIVE_PATH_RE.test(judged);
+    // Judge the sensitive-path mention PER SEGMENT a shell actually executes.
+    //
+    // `withoutMetadataCommands` returns null for a segment made only of metadata
+    // verbs — the case where no content can leave. It used to be applied to the
+    // WHOLE command, so `ssh h 'ls -la config.env'` was still judged as one line
+    // containing `ssh` (not metadata) and the path survived. The remote payload
+    // never got the exemption, which is why `ssh` plus any sensitive path word
+    // blocked ordinary git work: 33 of 79 blocks in one real session were this
+    // shape, and the model responded by moving payloads into helper files.
+    //
+    // `shellSourceSegments` already descends into `ssh HOST '…'`, `sh -c '…'`
+    // and heredocs fed to a shell, so this judges exactly the strings a shell
+    // runs.
+    const pathRisk = shellSourceSegments(judged).some((seg) => {
+      // Judge what the shell will RESOLVE, not prose it will print. A quoted
+      // span is data: `git commit -m "token lives in .picoclaw/.security.yml"`
+      // and `echo "the bot token lives in …"` name the file without touching
+      // it. This is the same quoted-data bug 0.13.3 removed from the env-dump
+      // rule, surviving one layer over in the path test — measured: 28 of 33
+      // remaining exfil blocks were prose, and the model's response was to move
+      // its payloads into helper files to get around the blocker.
+      const operands = withoutQuotedData(seg);
+      if (!SENSITIVE_PATH_RE.test(operands)) return false;
+      // A metadata-only segment (every verb reports attributes) cannot carry
+      // content either.
+      return withoutMetadataCommands(operands) !== null;
+    });
     // The `Authorization`-style header name is not itself the secret; only the
     // value is. With a local container dispatch and no sensitive path, what is
     // left is a header name plus an expansion that never left this machine --
@@ -1016,9 +1188,10 @@ export function checkBashExfil(command: string): string | undefined {
     const reachesOutside = urlHostIsOutside || OUTSIDE_NC_RE.test(judged);
     // A NAME is not a credential. `grep -iv -E "token|key|secret"` filters a
     // listing; `echo "field name: token"` prints a word. Neither carries a value,
-    // so neither can leak one. SECRET_KEY_WITH_VALUE_RE is the same key set with
-    // the value attached, which is what actually leaves the machine.
-    const nameRisk = (SECRET_KEY_WITH_VALUE_RE.test(judged) && !localContainerDispatch) ||
+    // so neither can leak one. `hasNamedSecretValue` is the same key set with a
+    // value that survived the placeholder test — a shape match on `dummy`,
+    // `present` or `str` is a word, not a credential.
+    const nameRisk = (hasNamedSecretValue(judged) && !localContainerDispatch) ||
                      (localContainerDispatch && reachesOutside);
 
     if (nameRisk || pathRisk) {
@@ -1027,6 +1200,120 @@ export function checkBashExfil(command: string): string | undefined {
   }
 
   return undefined;
+}
+
+/**
+ * Blank out quoted spans and trailing `#` comments, leaving only the text the
+ * shell will actually RESOLVE as arguments.
+ *
+ * This is not "ignore quotes" — quoting is exactly what makes a string data. The
+ * exfil path test ran on the raw segment, so a path named inside a commit
+ * message, an `echo` banner, or a `sed` script counted as a file being read.
+ * 28 of the 33 remaining exfil blocks in one measured session were this shape.
+ *
+ * Command substitution inside double quotes is NOT stripped: `"$(cat f)"` runs,
+ * and the lexer already recurses into it, so it reaches this function as its own
+ * segment.
+ */
+export function withoutQuotedData(segment: string): string {
+  let out = "";
+  let i = 0;
+  while (i < segment.length) {
+    const ch = segment[i]!;
+    if (ch === "\\") {
+      out += segment.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const close = segment.indexOf(ch, i + 1);
+      out += " ";
+      i = close === -1 ? segment.length : close + 1;
+      continue;
+    }
+    // A `#` at a word boundary starts a comment; the rest is not executed.
+    if (ch === "#" && (i === 0 || /\s/.test(segment[i - 1]!))) break;
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * Commands that report METADATA about a path: existence, size, mode, owner,
+ * line count, git tracking. None of them open the file's contents.
+ *
+ * This list exists because the block message itself recommends exactly this
+ * shape ("name the file without opening it, a count, a yes/no check") and the
+ * path layer then blocked it: `stat -c %a auth.json`, `wc -l .env`, `ls .env`,
+ * `git ls-files .env`, `test -f .env` all returned "references protected path".
+ * Advice that the enforcement refuses is worse than no advice — it spends a turn
+ * and teaches the model that the message cannot be trusted.
+ *
+ * Kept deliberately tight: these are commands whose OUTPUT cannot contain file
+ * content. Anything that can print a line goes through the normal transform
+ * check.
+ */
+export const METADATA_ONLY_COMMANDS = new Set([
+  "ls", "stat", "file", "readlink", "realpath", "du", "wc", "test", "[",
+  "basename", "dirname", "df", "find",
+  // `echo`/`printf` print their own arguments. They cannot open a file, so a
+  // path named to them is a path being NAMED — the case this allowlist exists
+  // for. `test -f .env && echo present` was blocked as exfiltration because
+  // `echo` counted as a verb that reads.
+  "echo", "printf",
+]);
+
+/**
+ * `git` subcommands that report where a path is tracked without printing its
+ * contents. `git show` / `git cat-file` are NOT here: they print blobs.
+ */
+export const GIT_METADATA_SUBCOMMANDS = new Set([
+  "ls-files", "check-ignore", "check-attr", "status", "diff", "log", "rev-parse",
+  "has-ignore", "cat-file-e", "whatchanged",
+]);
+
+/**
+ * Verbs that re-introduce arbitrary commands from a pipeline or a string, so a
+ * metadata verb earlier in the line proves nothing about what runs later.
+ *
+ * `wc -l .env | xargs cat` is the shape: `wc` prints "3 .env", and `xargs` turns
+ * that into `cat 3 .env` — the metadata step was just a way to smuggle the path
+ * past the allowlist.
+ */
+export const REINTRODUCES_COMMAND_RE = /(?:^|[;|&\s])(?:xargs|eval|exec|parallel)(?:[\s;|&]|$)|\bsh\s+-[a-z]*c\b|\bbash\s+-[a-z]*c\b/;
+
+/**
+ * Strip the metadata commands from a command so the remaining words are judged
+ * as usual. Returns null when nothing readable remains (the whole command was a
+ * metadata query, which is the shape the remedy recommends) or when the command
+ * can re-introduce a command from its own output, in which case the allowlist
+ * does not apply.
+ */
+function withoutMetadataCommands(command: string): string | null {
+  // A command that re-introduces commands from its own output gets judged IN
+  // FULL: the metadata verb earlier in the line proves nothing about what runs
+  // later, so nothing may be stripped.
+  if (REINTRODUCES_COMMAND_RE.test(command)) return command;
+  const words = commandWords(command);
+  if (words.length === 0) return null;
+  let kept = 0;
+  const parts: string[] = [];
+  for (const w of words) {
+    const base = (w.word.split("/").pop() ?? w.word).toLowerCase();
+    if (base === "git") {
+      const sub = (w.args[0] ?? "").toLowerCase();
+      if (GIT_METADATA_SUBCOMMANDS.has(sub)) continue;
+      kept++;
+      parts.push([w.word, ...w.args].join(" "));
+      continue;
+    }
+    if (METADATA_ONLY_COMMANDS.has(base)) continue;
+    kept++;
+    parts.push([w.word, ...w.args].join(" "));
+  }
+  if (kept === 0) return null;
+  return parts.join(" ; ");
 }
 
 export function checkBashWords(command: string, cwd: string, mode: "max" | "basic" | "auto" | "off"): string | undefined {
@@ -1043,20 +1330,68 @@ export function checkBashWords(command: string, cwd: string, mode: "max" | "basi
       const danger = permissionChangeDanger(baseWord, words);
       if (danger) return danger;
     }
+  }
 
-    const pathReason = checkPathSensitivity(resolvePath(cwd, word));
-    if (pathReason.matched && (mode === "max" || mode === "auto")) {
-      return `command references protected path: ${word}`;
+  // The path layer runs on the command with metadata-only verbs REMOVED, so
+  // `ls -l .env` and `test -f .env` pass while `cat .env` and `ls .env | xargs
+  // cat` still block. A command made entirely of metadata verbs leaves nothing
+  // to read, so it cannot leak.
+  // Judge every segment a shell actually runs, not just the outer line.
+  //
+  // `ssh HOST 'ls -la f'` is a metadata query, but the outer segment is `ssh`,
+  // which is not metadata — so stripping metadata verbs from the WHOLE command
+  // left `ssh …` behind and the path still blocked. The remote payload never got
+  // the exemption, which is why `ssh` plus any sensitive path was the single
+  // largest block category in one real session. `shellSourceSegments` descends
+  // into `ssh HOST '…'`, `sh -c '…'` and heredocs fed to a shell.
+  const segments = shellSourceSegments(command.normalize("NFKC"));
+  for (const [i, segment] of segments.entries()) {
+    // A names-only read proves a variable EXISTS without emitting anything after
+    // the `=`: `grep -o '^[A-Z_]*=' .env`. This is the remedy the block message
+    // recommends, and checkBashExfil already honours it — but this layer did not,
+    // so the advice and the path check disagreed and the model had no legal move.
+    if (isNamesOnlyInspection(segment)) continue;
+    // When the walk found an inner script, the OUTER segment is a transport
+    // (`ssh HOST '…'`, `sh -c '…'`) whose quoted payload is already its own
+    // segment. Judging the outer raw double-counts the payload against `ssh`,
+    // which is not a metadata verb, so the payload never gets the exemption it
+    // earned. Strip only the dispatcher's quoted data; every other segment is
+    // judged raw, so `cat '.env'` and `scp .env host:` still block.
+    const isDispatcherOuter = segments.length > 1 && i === 0;
+    const reason = judgePathSegment(isDispatcherOuter ? withoutQuotedData(segment) : segment, cwd, mode);
+    if (reason) return reason;
+  }
+  return undefined;
+}
+
+/**
+ * Path rules for one executed segment. Returns undefined when the segment is
+ * made entirely of metadata verbs, which is the shape that cannot carry
+ * content.
+ */
+function judgePathSegment(segment: string, cwd: string, mode: "max" | "basic" | "auto" | "off"): string | undefined {
+  const judged = withoutMetadataCommands(segment);
+  if (judged !== null) {
+    const judgedWords = shellWords(judged.normalize("NFKC"));
+    for (const word of judgedWords) {
+      const pathReason = checkPathSensitivity(resolvePath(cwd, word));
+      if (pathReason.matched && (mode === "max" || mode === "auto")) {
+        return `command references protected path: ${word}`;
+      }
+    }
+
+    const mentionsSensitivePath = judgedWords.some((w) => checkPathSensitivity(resolvePath(cwd, w)).matched);
+    const readsOrTransforms = judgedWords.some((w) =>
+      TRANSFORM_COMMANDS.has(w.toLowerCase().split("/").pop() ?? w.toLowerCase())
+    );
+    if (mentionsSensitivePath && readsOrTransforms && (mode === "max" || mode === "auto")) {
+      return "command appears to read or transform sensitive files";
     }
   }
 
-  const mentionsSensitivePath = words.some((w) => checkPathSensitivity(resolvePath(cwd, w)).matched);
-  const readsOrTransforms = words.some((w) => TRANSFORM_COMMANDS.has(w.toLowerCase().split("/").pop() ?? w.toLowerCase()));
-  if (mentionsSensitivePath && readsOrTransforms && (mode === "max" || mode === "auto")) {
-    return "command appears to read or transform sensitive files";
-  }
-
-  if (commandHasSecret(command)) {
+  // The secret scan runs on the segment too: `ssh h 'BASE64=...'` must be
+  // judged by the string the remote shell receives.
+  if (commandHasSecret(segment)) {
     return "command contains secret-looking material";
   }
 
@@ -1111,7 +1446,7 @@ export const SECRET_PATTERNS: SecretPattern[] = [];
 export function commandHasSecret(command: string): boolean {
   const normalized = command.normalize("NFKC");
   const stripped = stripGitSHAs(normalized);
-  if (SECRET_ASSIGNMENT_RE.test(stripped)) return true;
+  if (isSecretAssignment(stripped)) return true;
   const { findings } = detectAll(command);
   return findings.length > 0;
 }
@@ -1119,7 +1454,7 @@ export function commandHasSecret(command: string): boolean {
 /** Content-layer variant: same engine, but a bare digest is ordinary content. */
 export function contentHasSecret(value: string): boolean {
   const stripped = stripGitSHAs(value);
-  if (PEM_RE.test(value) || SECRET_ASSIGNMENT_RE.test(stripped)) return true;
+  if (PEM_RE.test(value) || isSecretAssignment(stripped)) return true;
   const { findings } = detectAll(value);
   return findings.length > 0;
 }

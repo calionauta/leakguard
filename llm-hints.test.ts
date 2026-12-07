@@ -12,6 +12,7 @@ import test from "node:test";
 import {
   blockHeadline,
   blockMessage,
+  classifyBashBlock,
   escapeHatches,
   redactionNote,
   remedyFor,
@@ -36,8 +37,8 @@ test("headline degrades gracefully when the pattern is unknown", () => {
 test("a block message always carries a remedy and an escape hatch", () => {
   const msg = blockMessage({ pattern: "OpenAI API Key", tool: "write", location: "line 3" });
   assert.match(msg, /"OpenAI API Key"/);
-  assert.match(msg, /allow-once/, "must tell the model the human escape hatch");
-  assert.match(msg, /will not help/, "must preempt cosmetic retries");
+  assert.match(msg, /allow-once/, "must tell the model what the human lever actually does");
+  assert.match(msg, /same block/, "must preempt cosmetic retries");
 });
 
 test("remedies are pattern-specific, not one generic sentence", () => {
@@ -82,10 +83,49 @@ test("repeatWarning says the syntax is not the problem", () => {
 
 test("escape hatches are ordered cheapest-first", () => {
   const h = escapeHatches();
-  const iProceed = h.indexOf("proceed without it");
-  const iHuman = h.indexOf("allow-once");
-  assert.ok(iProceed >= 0 && iHuman >= 0);
-  assert.ok(iProceed < iHuman, "cheapest option (skip the value) must come first");
+  const iProceed = h.indexOf("Drop the value");
+  const iNames = h.indexOf("key NAMES");
+  assert.ok(iProceed >= 0 && iNames >= 0);
+  assert.ok(iProceed < iNames, "cheapest option (skip the value) must come first");
+});
+
+test("a blocked tool call never advertises allow-once as the way through", () => {
+  // allow-once only skips REDACTION of an already-produced tool_result. It never
+  // lets a blocked tool_call run. Offering it as the escape hatch spent turns on
+  // a lever that does not exist — 0 allows were recorded across 94 blocks.
+  const msg = blockMessage({ tool: "write", pattern: "secret assignment (KEY=value)" });
+  assert.match(msg, /does\s+NOT/);
+  assert.match(msg, /mode basic/);
+});
+
+test("the recommended metadata commands are listed as allowed", () => {
+  const h = escapeHatches();
+  for (const cmd of ["ls -l", "stat -c", "wc -l", "test -f", "git ls-files", "grep -o '^[A-Z_]*='"]) {
+    assert.ok(h.includes(cmd), `remedy must name the allowed form: ${cmd}`);
+  }
+});
+
+test("classifyBashBlock maps every detector reason to a curated pattern", () => {
+  const cases: Array<[string, string]> = [
+    ["command references protected path: .env", "sensitive file"],
+    ["command appears to read or transform sensitive files", "sensitive file"],
+    ["command references sensitive environment variable names", "sensitive environment variable"],
+    ["command attempts to dump environment variables", "environment dump"],
+    ["command attempts to transform or smuggle secret-looking material", "secret through an encoder"],
+    ["command combines network discovery/transfer with sensitive material", "exfiltration with credential"],
+    ["command uses critical system utility: dd", "critical system utility"],
+    ["command contains secret-looking material", "secret assignment (KEY=value)"],
+    ["chmod 777 makes a file world-writable", "permission change"],
+  ];
+  for (const [reason, want] of cases) {
+    assert.equal(classifyBashBlock(reason).pattern, want, reason);
+  }
+  // Every pattern must select a curated remedy, never the generic fallback.
+  const FALLBACK = remedyFor(undefined);
+  for (const [reason] of cases) {
+    const { pattern } = classifyBashBlock(reason);
+    assert.notEqual(remedyFor(pattern), FALLBACK, `no curated remedy for ${pattern}`);
+  }
 });
 
 test("redaction note names the rules that fired", () => {

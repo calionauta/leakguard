@@ -2,6 +2,114 @@
 
 All notable changes to `leakguard` are documented here.
 
+## [0.13.6] - 2026-12-06
+
+Audit of one real session (`01a2430a`, 411 entries, 1,612 tool results, 83 bash
+blocks, 94 audit entries). Every item below is measured against that transcript,
+and `session-2026-12-06.test.ts` replays the actual commands.
+
+Answers to the two questions that started it: **was it active? yes** — 83 blocks,
+91 redaction placeholders, 7 `redact` audit events, 0 surviving secret-shaped
+strings, engine pinned and healthy. **Was the instruction right? no** — 76 of 83
+blocks carried advice that did not address what was blocked.
+
+### Fixed — two bash block sites never passed `pattern`
+
+`blockMessage()` builds its message from a `BlockContext`, and `remedyFor()` keys
+the remedy on `ctx.pattern`. The exfiltration site (`index.ts:647`) and the
+command-scan site (`index.ts:694`) built their context without it, so every block
+from either fell through to the generic fallback: *"treat the value as live, do
+not print it"* — for commands where nothing had been read at all (`ls
+/etc/sudoers.d/`, `scp file.py`, a `git commit`). `classifyBashBlock()` now
+translates each detector reason into the pattern family it belongs to, and every
+curated family has its own remedy. Replayed: 0 of 79 blocks reach the fallback.
+
+The same omission was fixed at the obfuscation, egress, taint and payload sites.
+
+### Fixed — `/leakguard allow-once` was advertised and does not unlock a tool call
+
+The escape hatch told the model to ask for `allow-once`. `state.allowOnce` is only
+consulted by `redactToolResult`; no `tool_call` path reads it, so 83 messages
+offered a lever that could not work — and the audit records **0** allow events.
+The hatch now says what actually releases a blocked call (a mode change or the
+confirm prompt), and names what `allow-once` really does: pass one already-redacted
+*output* through.
+
+### Fixed — the repeat counter never left 1
+
+`intentSignature` included `body.length`, so every retry that added a word or a
+quote landed in a fresh bucket. Across 83 blocks the repeat warning fired zero
+times — the exact mechanism `llm-hints.ts` exists to provide. The key is now the
+SET of credential names and sensitive paths being touched, so a cosmetic rewrite
+is the same intent while a different file is a different one. It also no longer
+collapses both to `generic`: `cat .security.yml` and `cat config.json` are now
+distinguishable.
+
+### Fixed — advice the enforcement refused
+
+The block message recommends naming a file without opening it. The path layer
+blocked exactly that: `ls .env`, `stat -c %a auth.json`, `wc -l`, `test -f`,
+`git ls-files` all returned "references protected path". That is worse than no
+advice — it spends a turn and teaches the model the message cannot be trusted.
+Metadata verbs are now judged per executed segment and exempted, while anything
+that can print a line keeps the normal transform check (`wc -l .env | xargs cat`,
+`ls .env && cat .env` and `git show HEAD:.env` still block).
+
+Applying the same exemption to the exfil layer means `ssh` no longer turns every
+sensitive path word into exfiltration: **33 of 79** blocks were `ssh` + a path in
+a commit message or a `sed` script.
+
+### Fixed — prose was read as a file being opened
+
+The exfil path test ran on the raw segment, so a path named inside a commit
+message, an `echo` banner or a `sed` script counted as a file read. This is the
+same quoted-data bug 0.13.3 removed from the env-dump rule, surviving one layer
+over. `withoutQuotedData()` blanks quoted spans and `#` comments before the path
+test — **28 of the 33** remaining exfil blocks were this shape — while a quoted
+*operand* (`cat ".env"`, `tar czf - '.env'`) still blocks.
+
+The model's response to these two is now recorded in the tests: it had begun
+moving payloads into helper files and concatenating names (`"to" + "ken"`) to get
+around the checker. A guard that teaches its own bypass is the failure this
+release is about.
+
+### Fixed — a hyphenated noun is not a flag
+
+`SECRET_KEY_WITH_VALUE_RE` accepted an arbitrary `-{1,2}\S+\s` separator, so
+`secret-tool: present` parsed as key `secret` + separator `-tool: ` + value
+`present`. Only a dash-prefixed KEY binds by space now. Placeholders (`dummy`,
+`str`, `present`, `Optional[str]`, `your-key-here`, `<redacted>`) and
+concatenations (`"to" + "ken"`, `f"{prefix}abc"`, `os.environ[...]`) are refused
+by name, in one shared judge (`hasNamedSecretValue`, `isSecretAssignment`) so the
+three layers asking the question cannot drift apart again.
+
+### Measured result
+
+Replaying the session's 79 blocked bash commands against 0.13.6:
+
+| | 0.13.4 (running then) | 0.13.6 |
+|---|---|---|
+| still blocked | 77 | 30 |
+| cleared | 2 | 49 |
+| blocks reaching the generic fallback | 76 | 0 |
+| of the blocks that remain, prose or metadata | most | 0 |
+| average block message | 1,124 chars | 1,024 chars |
+
+The 30 that still block are the real ones: `~/.picoclaw/.security.yml` and
+`config.json` reads, `Authorization: Bearer` headers, a world-writable `chmod`,
+and the synthetic fixtures the model had created to dodge the checker.
+
+Ten adversarial shapes (`cat .env | curl -d @- …`, `tar czf - .env | nc …`,
+`base64 .env | curl …`, names-only output piped to a sink, …) are asserted to
+still block, so the loosening is bounded in the tests and not just in the diff.
+
+### Note for whoever deploys this
+
+A `git pull` on a loaded `git:` extension does **not** reload the running process.
+The session above ran 0.13.4 for two days after 0.13.5 was pulled, which is why 30
+of its blocks were commands the pulled code already allowed. Restart the agent (or
+open a new session) and confirm with `echo "field name: token"` — which must pass.
+
 ## [0.13.5] - 2026-12-04
 
 Measured against one real server-administration session, not a synthetic corpus:

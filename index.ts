@@ -71,6 +71,7 @@ import {
 } from "./security.js";
 import {
   blockMessage,
+  classifyBashBlock,
   repeatWarning,
   redactionNote,
   remedyFor,
@@ -152,6 +153,51 @@ const FILE_WRITE_COMMANDS = new Set([
 const FILE_DELETE_COMMANDS = new Set([
   "rm", "unlink", "shred", "srm", "del", "erase", "trash",
 ]);
+
+/**
+ * The tokens that identify an INTENT: credential names and sensitive file names.
+ * Used to key the per-intent block counter, so re-wording a command does not
+ * look like a fresh attempt.
+ */
+const CREDENTIAL_NAME_OR_PATH_RE =
+  /(?:authorization|cookie|password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential)[A-Za-z0-9_-]*/gi;
+
+/**
+ * Coarse intent signature: the model's GOAL, not its spelling. `bash cat` and a
+ * `write` with the same payload share a signature when they mention the same
+ * sensitive token, so the 2nd attempt can be answered differently from the 1st.
+ *
+ * Deliberately INSENSITIVE to length and formatting. It used to hold
+ * `body.length`, so every retry that added a word or a quote landed in a fresh
+ * bucket and the counter never left 1 — the repeat warning, which llm-hints.ts
+ * exists to deliver, never fired once in 83 blocks of a measured session. What
+ * identifies the intent is the SET of sensitive tokens being touched.
+ */
+export function intentSignature(toolName: string, input: unknown): string {
+  let body = "";
+  try {
+    body = typeof input === "string" ? input : JSON.stringify(input ?? "");
+  } catch {
+    body = toolName;
+  }
+  const family = toolName === "write" || toolName === "edit" ? "write" : toolName;
+  const tokens = new Set<string>();
+  // CREDENTIAL_NAME_OR_PATH_RE is global: reset lastIndex so a shared regex
+  // cannot make the second call of a turn match from a stale offset.
+  CREDENTIAL_NAME_OR_PATH_RE.lastIndex = 0;
+  for (const m of body.match(CREDENTIAL_NAME_OR_PATH_RE) ?? []) {
+    tokens.add(m.toLowerCase().replace(/["']/g, ""));
+  }
+  // Credential NAMES are not enough: `cat .security.yml` and `cat config.json`
+  // both carry no credential word, so both collapsed to "generic" and shared
+  // one counter — different intents answered as one. The sensitive PATHS being
+  // touched are the other half of what makes two attempts the same attempt.
+  for (const m of body.match(/[\w.~/-]*(?:\.env\b|\.security\.ya?ml|\.ssh\b|\.aws\b|\.npmrc|\.netrc|\.git-credentials|id_(?:rsa|ed25519|ecdsa|dsa)|auth\.json|credentials\.json|secrets\.(?:json|ya?ml))/gi) ?? []) {
+    tokens.add(m.toLowerCase().replace(/["']/g, ""));
+  }
+  const shape = [...tokens].sort().join("|");
+  return `${family}:${shape || "generic"}`;
+}
 
 // ============================================================================
 // Utility functions
@@ -326,24 +372,7 @@ export default function leakguardPersonal(pi: ExtensionAPI): void {
     return true; // user allowed → proceed
   };
 
-  /**
-   * Coarse intent signature: the model's *goal*, not its spelling. `bash cat`
-   * and a `write` with the same payload share a signature when they mention the
-   * same sensitive token, so the 2nd attempt can be answered differently from
-   * the 1st.
-   */
-  const intentSignature = (toolName: string, input: unknown): string => {
-    let body = "";
-    try {
-      body = typeof input === "string" ? input : JSON.stringify(input ?? "");
-    } catch {
-      body = toolName;
-    }
-    const family = toolName === "write" || toolName === "edit" ? "write" : toolName;
-    const touched = body.length > 4000 ? body.slice(0, 4000) : body;
-    return `${family}:${touched.length}:${family === "bash" ? "shell" : "payload"}`;
-  };
-
+  /** Count the attempt for this intent; see intentSignature for why the key is a token set. */
   const bumpAttempts = (toolName: string, input: unknown): number => {
     const key = intentSignature(toolName, input);
     const next = (state.blockAttempts.get(key) ?? 0) + 1;
@@ -617,13 +646,20 @@ export default function leakguardPersonal(pi: ExtensionAPI): void {
     // --- 2026 security layers ---
     const obfuscation = checkObfuscation(input.command);
     if (obfuscation && isBlockMode(state.mode)) {
-      const ok = await confirmBlock(ctx, "⚠️ Obfuscated Command", `leakguard: ${obfuscation}\n\nCommand will be blocked unless you allow it.\n\nAllow?`, "Obfuscation");
-      if (!ok) return { block: true, reason: blockMessage({ tool: "bash", location: "obfuscated command", masked: obfuscation }) };
+      const attempts = bumpAttempts("bash", input.command);
+      const ok = await confirmBlock(ctx, "⚠️ Obfuscated Command", `leakguard: ${obfuscation}\n\nCommand will be blocked unless you allow it.\n\nAllow?`, "Obfuscation", { tool: "bash", pattern: "obfuscated command", location: "command argument", attempts });
+      if (!ok) {
+        return {
+          block: true,
+          reason: blockMessage({ tool: "bash", pattern: "obfuscated command", location: "command argument", masked: obfuscation, attempts }),
+        };
+      }
     }
 
     const egress = checkEgressSecrets(input.command);
     if (egress) {
-      const ok = await confirmBlock(ctx, "⚠️ Egress DLP", `leakguard: ${egress}\n\nCommand will be blocked unless you allow it.\n\nAllow?`, "Egress DLP");
+      const attempts = bumpAttempts("bash", input.command);
+      const ok = await confirmBlock(ctx, "⚠️ Egress DLP", `leakguard: ${egress}\n\nCommand will be blocked unless you allow it.\n\nAllow?`, "Egress DLP", { tool: "bash", pattern: "egress with credential", location: "egress with credential", masked: egress, attempts });
       if (!ok) {
         return {
           block: true,
@@ -636,6 +672,7 @@ export default function leakguardPersonal(pi: ExtensionAPI): void {
             pattern: "egress with credential",
             location: "egress with credential",
             masked: egress,
+            attempts,
           }),
         };
       }
@@ -643,8 +680,24 @@ export default function leakguardPersonal(pi: ExtensionAPI): void {
 
     const exfil = checkBashExfil(input.command);
     if (exfil && (isBlockMode(state.mode) || exfil.includes("secret") || exfil.includes("environment"))) {
-      const ok = await confirmBlock(ctx, "⚠️ Exfiltration Risk", `leakguard: ${exfil}\n\nCommand will be blocked unless you allow it.\n\nAllow?`, "Exfiltration");
-      if (!ok) return { block: true, reason: blockMessage({ tool: "bash", location: "exfiltration risk", masked: exfil }) };
+      const attempts = bumpAttempts("bash", input.command);
+      const ok = await confirmBlock(ctx, "⚠️ Exfiltration Risk", `leakguard: ${exfil}\n\nCommand will be blocked unless you allow it.\n\nAllow?`, "Exfiltration", { ...classifyBashBlock(exfil), tool: "bash", attempts });
+      if (!ok) {
+        return {
+          block: true,
+          // `pattern` is what remedyFor() keys on and `attempts` is what makes
+          // the repeat warning fire. Neither was passed here, so this site gave
+          // the generic "treat it as live" fallback and never escalated: the
+          // model could rewrite the same intent forever and see attempt 1 each
+          // time.
+          reason: blockMessage({
+            tool: "bash",
+            ...classifyBashBlock(exfil),
+            masked: exfil,
+            attempts,
+          }),
+        };
+      }
     }
 
     const words = checkBashWords(input.command, ctx.cwd, state.mode);
@@ -664,7 +717,7 @@ export default function leakguardPersonal(pi: ExtensionAPI): void {
           "⚠️ Risky Command (looks like a search pattern)",
           `leakguard: ${words}\n\n${searchPatternHint(asPattern)}\n\nAllow?`,
           "Command Scan",
-          { tool: "bash", location: "command argument", pattern: undefined, attempts }
+          { tool: "bash", ...classifyBashBlock(words), attempts }
         );
         if (!ok) {
           return {
@@ -686,14 +739,16 @@ export default function leakguardPersonal(pi: ExtensionAPI): void {
         "⚠️ Risky Command",
         `leakguard: ${words}\n\nCommand will be blocked unless you allow it.\n\nAllow?`,
         "Command Scan",
-        { tool: "bash", location: "command argument", attempts }
+        { tool: "bash", ...classifyBashBlock(words), attempts }
       );
       if (!ok) {
         return {
           block: true,
+          // `pattern` used to be omitted, so every command-scan block — the
+          // most common category by far — got the generic fallback remedy.
           reason: blockMessage({
             tool: "bash",
-            location: `command argument (${words})`,
+            ...classifyBashBlock(words),
             attempts,
           }),
         };
@@ -937,7 +992,11 @@ export default function leakguardPersonal(pi: ExtensionAPI): void {
         if (!ok) {
           return {
             block: true,
-            reason: blockMessage({ tool: "write", location: "payload references tainted sensitive content" }),
+            reason: blockMessage({
+              tool: "write",
+              pattern: "tainted payload",
+              location: "payload references tainted sensitive content",
+            }),
           };
         }
       }
@@ -983,7 +1042,11 @@ export default function leakguardPersonal(pi: ExtensionAPI): void {
         if (!ok) {
           return {
             block: true,
-            reason: blockMessage({ tool: e.toolName, location: "payload references secret-looking material" }),
+            reason: blockMessage({
+              tool: e.toolName,
+              pattern: "secret assignment (KEY=value)",
+              location: "payload references secret-looking material",
+            }),
           };
         }
       }
