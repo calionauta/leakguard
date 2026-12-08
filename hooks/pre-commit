@@ -86,9 +86,69 @@ if [ -n "$blocked_env" ]; then
 fi
 
 # --- 3. betterleaks over the staged diff ----------------------------------
-if ! "$BL_BIN" git --staged --config "$BL_CFG" --no-banner --log-level fatal >&2; then
+#
+# --validation is ON here, and only here.
+#
+# The engine has 218 rules that can ask the provider whether a finding is live
+# (`ValidationStatus`: valid / revoked / ...). That answer is the most
+# actionable thing a person can be told at commit time -- "revoked" means it was
+# exposed and already rotated, "valid" means it is live right now -- and the
+# TypeScript client used to discard the field entirely.
+#
+# It is NOT enabled in the per-call scanner because it makes network requests to
+# the providers: measured on this host a 14 KB payload went 0.05s -> 0.29s with
+# the flag, and a scanner that runs on every tool call should not contact third
+# parties each time. A commit is one run, in front of a human, where 300ms is
+# free and the verdict is worth the request.
+#
+# No --validation-status filter: nothing is suppressed. On a commit gate the only
+# safe default is to show every finding and label it.
+VALIDATION_REPORT="$(mktemp -t leakguard-validate)"
+trap 'rm -f "$VALIDATION_REPORT"' EXIT
+
+# Bounded, and the bound is the point: --validation makes network calls, and a
+# commit hook that can hang is worse than one that blocks. If the engine does
+# not come back in time we fall back to the same scan WITHOUT validation, which
+# is what every other surface runs anyway. Losing the verdict is acceptable;
+# losing the gate, or hanging the commit, is not.
+scan_staged() {
+  "$BL_BIN" git --staged --config "$BL_CFG" --no-banner --log-level fatal \
+    --report-format json --report-path "$VALIDATION_REPORT" "$@"
+}
+
+if command -v perl >/dev/null 2>&1; then
+  # Portable sub-second timeout without requiring GNU coreutils on macOS.
+  perl -e 'alarm shift; exec @ARGV' 20 \
+    "$BL_BIN" git --staged --config "$BL_CFG" --no-banner --log-level fatal \
+    --validation --report-format json --report-path "$VALIDATION_REPORT" >&2
+  gate=$?
+  if [ "$gate" -eq 142 ] || [ "$gate" -eq 124 ]; then
+    echo "secret-gate: validation timed out; re-scanning without it (still blocking)" >&2
+    if scan_staged >&2; then gate=0; else gate=1; fi
+  fi
+else
+  if scan_staged --validation >&2; then gate=0; else gate=1; fi
+fi
+
+if [ "$gate" -ne 0 ]; then
   echo "secret-gate: betterleaks reported a credential in the staged diff." >&2
   echo "  if this is a fixture, build the string at runtime; if real, rotate it." >&2
+  # Surface live/revoked when the engine got an answer. An unknown status is
+  # NOT a clean bill of health: only "no finding" is.
+  if [ -s "$VALIDATION_REPORT" ]; then
+    python3 - "$VALIDATION_REPORT" <<'PY' >&2 2>/dev/null || true
+import json, sys
+try:
+    findings = json.load(open(sys.argv[1]))
+except Exception:
+    findings = []
+for f in findings:
+    st = f.get("ValidationStatus") or "not checked"
+    rule = f.get("RuleID", "?")
+    line = f.get("StartLine", "?")
+    print("  %-24s line %-5s validation: %s" % (rule, line, st))
+PY
+  fi
   status=1
 fi
 
@@ -98,8 +158,26 @@ fi
 
 # --- 4. chain to the repo's own hook -------------------------------------
 # Without this, setting core.hooksPath globally disables every local hook.
-LOCAL_HOOK="$(git rev-parse --git-dir 2>/dev/null)/hooks/pre-commit"
+#
+# But NOT when the local hook IS this file. Measured the hard way: copying this
+# hook to .git/hooks/pre-commit (a perfectly reasonable thing to do) made it
+# exec itself forever -- the commit never finished and never failed, it just
+# hung. A gate that hangs is worse than one that blocks: the user cannot tell
+# whether they are waiting on a scan or a bug.
+#
+# Compare resolved paths, not strings: --absolute-git-dir gives us one side and
+# $0 can be relative, absolute, or a symlink depending on how git invoked it.
+LOCAL_HOOK="$(git rev-parse --absolute-git-dir 2>/dev/null)/hooks/pre-commit"
 if [ -x "$LOCAL_HOOK" ]; then
+  self="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")"
+  # Resolve symlinks on both sides where the platform allows it, so a symlinked
+  # install is still recognised as "me".
+  self_real="$(cd "$(dirname "$self")" 2>/dev/null && pwd -P)/$(basename "$self")"
+  local_real="$(cd "$(dirname "$LOCAL_HOOK")" 2>/dev/null && pwd -P)/$(basename "$LOCAL_HOOK")"
+  if [ "$self_real" = "$local_real" ]; then
+    # This file IS the repo's local hook; nothing left to chain to.
+    exit 0
+  fi
   exec "$LOCAL_HOOK" "$@"
 fi
 exit 0

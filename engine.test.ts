@@ -64,20 +64,31 @@ test("engine status is reported, never assumed", () => {
 // Every shape the hand-written list used to catch must still be caught.
 // ---------------------------------------------------------------------------
 
+// Each fixture has to be the length the PROVIDER issues, not the length that
+// happens to trip a loose regex. Two of these were wrong and the suite could not
+// tell, because the config used to carry duplicate rules with looser bounds:
+//
+//   github_pat_  needs 82 body chars; the fixture had 36 and was caught only by
+//                the deleted lg-github-token
+//   Slack        needs `<prefix>-<10..13 digits>-<10..13 digits>`; the fixture
+//                had one numeric group and was caught only by lg-slack-token
+//
+// A test that passes for the wrong reason is worse than no test: it locks in the
+// duplicate rule as load-bearing.
 const SHAPES: Array<[string, string]> = [
   ["AWS", P_AKIA + B32],
   ["AWS", P_ASIA + B32],
-  ["OpenAI", "sk-" + H],
-  ["Anthropic", "sk-ant-" + H],
+  ["OpenAI", "sk-" + gen(48, 5)],
+  ["Anthropic", "sk-ant-" + gen(30, 9)],
   ["GitHub", P_GHP + H],
-  ["GitHub", "github" + "_pat_" + H],
+  ["GitHub", "github" + "_pat_" + gen(82, 11)],
   ["GitHub", P_GHO + H],
   ["GitHub", P_GHS + H],
   ["GitLab", "glpat-" + H],
-  ["Slack", P_XOXB + "1234567890-" + gen(10, 7)],
+  ["Slack", P_XOXB + "1234567890-" + "1234567890"],
   ["Stripe", "sk" + "_live_" + H],
   ["npm", "npm" + "_" + H],
-  ["Vault", "hvs." + H],
+  ["Vault", "hvs." + gen(100, 13)],
   ["DB URL", "postgres://u:" + H + "@db:5432/x"],
   ["JWT", P_JWT_SEG1 + "." + P_JWT_SEG2 + "." + H],
 ];

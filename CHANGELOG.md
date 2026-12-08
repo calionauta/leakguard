@@ -2,6 +2,110 @@
 
 All notable changes to `leakguard` are documented here.
 
+## [0.13.9] - 2026-12-08
+
+The detection policy had no home. `config/betterleaks.toml` existed only at
+`~/.config/betterleaks/`: in no repo, on one machine, so no rule could be
+diffed, reviewed, or tested — and a fresh host silently ran the engine's bare
+defaults. That is how the custom-rule count reached eight while the engine
+already covered half of them, with nothing recording whether any given rule was
+still needed.
+
+Measured before changing anything, against engine 1.9.0 (471 rules), with
+realistic random bodies — **not** literals like `abcdefghijklmnopqrstuvwxyz`,
+which the engine allowlists globally and which had made an earlier sweep report
+two healthy rules as dead.
+
+### The config is versioned now
+
+`config/betterleaks.toml` is the source; `scripts/install-engine-config.sh`
+installs it, validates it with the engine, and backs up what it replaced.
+`--check` reports drift and changes nothing, so the pi checkout, the OpenCode
+plugin, the git hook and `verify-engine.py` all read the same file.
+
+### Removed — three rules that only double-reported
+
+Measured **value-level** (not "does the rule fire" but "does it report bytes the
+engine already reported"): `lg-stripe-key`, `lg-github-token` and
+`lg-google-api-key` were each a SECOND finding on the same value, never a first
+one. 8 rules -> 5.
+
+- `lg-stripe-key`: stock covers `[sr]k_(test|live|prod)…`; the `lg` rule was a
+  strict subset (live only, no `sk_test`).
+- `lg-github-token`: stock covers every classic prefix **and**
+  `github_pat_<82>`. The only thing it added was `ghp_<20..35>`, a length the
+  vendor does not issue.
+- `lg-google-api-key`: stock is `AIza[\w-]{35}`. This file claimed for weeks that
+  `\w` was narrower than `[0-9A-Za-z_-]`; it is not — the sets are identical. The
+  rule was a character-for-character copy that only added `AIza<36>`.
+
+Deleting them exposed why they had survived review: **their loose bounds were what
+made the suite pass.** `engine.test.ts` fed `github_pat_` + 36 chars (real ones
+are 82) and a Slack token with one numeric group (real ones have two);
+`security.test.ts` fed `"a".repeat(36)`, which the engine allowlists as a
+non-credential. Every one of those was caught only by the duplicate rule. The
+fixtures now use the length the provider actually issues.
+
+### Fixed — the same secret reported twice
+
+`detectAll` deduplicated only the residual patterns, never the engine's own
+findings, so any rule overlap surfaced as two findings for one value ("2 secrets"
+in the block message for one). Findings are now deduplicated by **span** (value +
+line + columns), highest confidence first, so two rules agreeing about the same
+bytes collapse to one while the same value at two positions stays two — the
+second occurrence still has to be redacted. The position-aware key was necessary:
+deduplicating by value alone left a token unredacted when it appeared in both a
+JSON key and a path, caught by `redproof.test.ts`.
+
+`lg-slack-token` narrowed to the legacy `xoxs` prefix (stock covers b/a/p at real
+length plus legacy `r`), and `lg-hashicorp-vault-token` now matches only the
+20–89 char range the engine's 90–120 range skips, so neither overlaps stock.
+
+### Fixed — the QA shapes
+
+- `lg-anthropic-openai-key` matched ordinary kebab-case words: `sk-task-2026-…`,
+  `sk-cache-invalidation-worker`, `sk-learn`. A native `filter` now drops values
+  that are 2+ lowercase word segments. Two earlier versions of this filter were
+  wrong in opposite directions and the suite caught both — `[a-z]` alone dropped
+  real mixed-case keys, and "all lowercase" alone dropped real all-lowercase
+  digest keys.
+
+### Moved — the identifier predicate left TypeScript
+
+`isIdentifierNotSecret` in `core/engine-client.ts` became an `[[allowlists]]`
+entry scoped to `generic-*`. The engine already expresses this, and its own
+`generic-api-key` carries a ~2000-entry stopword filter of the same kind; a
+second implementation in another language could only drift, and could only be
+tested by hand-constructing a finding instead of scanning a payload.
+
+The blanket `confidence !== "low"` filter that briefly replaced it was wrong and
+is gone: `generic-password` and `generic-credential-uri` are both low-confidence
+and both catch real leaks. `security.test.ts` caught that in one run, which is
+the argument for the decision living in the rules rather than at the call site.
+
+### Used, instead of discarded — `ValidationStatus`
+
+218 rules can ask the provider whether a finding is live. The field was dropped
+in `RawFinding`. It is now carried, and `--validation` is enabled **only** in
+`hooks/pre-commit`: measured 0.05s → 0.29s on a 14 KB payload, because it calls
+out to providers. A per-tool-call scanner should not contact third parties each
+time; a commit is one run, in front of a human, where the verdict is worth it.
+The hook bounds it at 20s and falls back to the same scan without validation.
+
+### Fixed — the hook could hang forever
+
+Installing it to `.git/hooks/pre-commit` made step 4 ("chain to the repo's own
+hook") `exec` itself recursively: the commit never finished and never failed.
+It now compares resolved paths and stops when it *is* the local hook. A gate
+that hangs is worse than one that blocks.
+
+### The test that would have caught all of this
+
+`verify-engine.py` gained two checks: config drift (check 7) and a two-sided
+behaviour test (check 8) over 13 fixtures assembled at runtime — 6 shapes that
+must stay quiet, 7 real token shapes that must still fire. One-sided would have
+missed the exact bug above, twice.
+
 ## [0.13.8] - 2026-12-08
 
 A red-proof: a blocked command was re-read against the corpus, and the rule

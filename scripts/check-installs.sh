@@ -217,6 +217,20 @@ check_engine() {
     return
   fi
   good "found at $found ($("$found" --version 2>/dev/null | head -1 || echo 'version unknown'))"
+
+  # The config is the detection POLICY and it lives in this repo, so a stale or
+  # missing install means the reviewed rules are not the running rules. This is
+  # the same class of failure as a stale pi checkout: correct on disk somewhere,
+  # wrong where it executes.
+  if [ -x "$ROOT/scripts/install-engine-config.sh" ]; then
+    if sh "$ROOT/scripts/install-engine-config.sh" --check >/dev/null 2>&1; then
+      good "config in sync with the repo"
+    else
+      bad "config is missing or differs from the repo"
+      sh "$ROOT/scripts/install-engine-config.sh" --check 2>&1 | sed -n '1,6p' | sed 's/^/  /' || true
+      hint "fix: scripts/install-engine-config.sh"
+    fi
+  fi
 }
 
 REMOTE=0

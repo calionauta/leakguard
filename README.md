@@ -49,6 +49,22 @@ install time; the OpenCode plugin and the git hook report DEGRADED and name the
 command. Updates are **reported, never applied** -- the rules are compiled into
 the binary, so a version bump is a rule change and must be reviewed.
 
+### 1b. The config (required, and it lives in this repo)
+
+```sh
+scripts/install-engine-config.sh        # config/betterleaks.toml -> ~/.config/betterleaks/
+scripts/install-engine-config.sh --check # drift only, changes nothing
+```
+
+The detection policy -- the seven `lg-*` rules and the allowlists that keep the
+engine's `generic-*` rules from crying wolf -- is [**`config/betterleaks.toml`**](./config/betterleaks.toml),
+versioned here and installed to where the engine reads it. Edit the repo copy;
+the installed copy is overwritten. `docs/config-policy.md` records why each rule
+exists and the measurement behind it.
+
+This is one-way on purpose. Without it, a fresh host silently ran the engine's
+bare defaults, and no rule could be reviewed or tested.
+
 ### 2. pi.dev
 
 ```sh
@@ -78,7 +94,8 @@ git config --global core.hooksPath ~/.git-hooks
 ### Verify, rather than assume
 
 ```sh
-python3 scripts/verify-engine.py     # engine rules intact, no local override
+python3 scripts/verify-engine.py     # engine rules intact, no local override,
+                                     # config in sync, 13-fixture behaviour test
 scripts/check-installs.sh --remote   # every host surface, both machines
 npm test                             # 151 unit tests
 npm run typecheck                    # root extension AND the OpenCode host

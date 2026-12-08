@@ -342,7 +342,16 @@ test("redactSecretsInText redacts GitHub PAT", () => {
 // dedicated pattern, and the generic "Token Assignment" rule only fires when
 // the token carries an explicit key= prefix). Built at runtime so these
 // fixtures never contain a literal token.
-const ghToken = (prefix: string, len = 36) => prefix + "a".repeat(len);
+// The body must not be a repeating character or a rotating alphabet: the engine
+// allowlists both as non-credentials (measured -- `ghp_` + 36x"a" reports ZERO
+// findings with stock rules). Four tests used "a".repeat(36) and passed only
+// because the config used to carry a second, looser GitHub rule that no longer
+// exists. A credential-shaped body is what the assertion is supposed to be
+// about, so the fixture generates one deterministically.
+const CRED_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const credBody = (len = 36, seed = 0): string =>
+  Array.from({ length: len }, (_, i) => CRED_ALPHABET[(i * 17 + seed * 31) % CRED_ALPHABET.length]).join("");
+const ghToken = (prefix: string, len = 36) => prefix + credBody(len);
 /** Token prefixes assembled from char codes so no literal prefix hostile
  *  to scanners sits in this file. */
 const SK_PREFIX = String.fromCharCode(115, 107, 45);
@@ -707,7 +716,7 @@ test("supply-chain metadata is not treated as secret material", () => {
 });
 
 test("a real vendor credential is still caught after the hex-floor change", () => {
-  const gh = "gh" + "p_" + "a".repeat(36);
+  const gh = "gh" + "p_" + credBody(36);
   const stats = { redactedByPattern: {} as Record<string, number> };
   const out = redactSecretsInText(`token = "` + gh + `"`, stats);
   assert.ok(out.count > 0, "GitHub PAT must still be redacted");
@@ -715,7 +724,7 @@ test("a real vendor credential is still caught after the hex-floor change", () =
 });
 
 test("redaction does not double-count when a generic rule overlaps a specific one", () => {
-  const gh = "gh" + "p_" + "a".repeat(36);
+  const gh = "gh" + "p_" + credBody(36);
   const stats = { redactedByPattern: {} as Record<string, number> };
   const out = redactSecretsInText(`api_key = "` + gh + `"`, stats);
   const placeholderCount = (out.text.match(/LEAKGUARD_REDACTED/g) ?? []).length;
@@ -723,13 +732,13 @@ test("redaction does not double-count when a generic rule overlaps a specific on
 });
 
 test("describeSecretMatch names the rule that fired", () => {
-  const gh = "gh" + "p_" + "a".repeat(36);
+  const gh = "gh" + "p_" + credBody(36);
   assert.equal(describeSecretMatch(`k = "` + gh + `"`), "GitHub PAT");
   assert.equal(describeSecretMatch("nothing here"), undefined);
 });
 
 test("locateSecretMatch returns the line number with the value masked", () => {
-  const gh = "gh" + "p_" + "a".repeat(36);
+  const gh = "gh" + "p_" + credBody(36);
   const payload = ["line one", "line two", `token = "` + gh + `"`].join("\n");
   const found = locateSecretMatch(payload);
   assert.ok(found);

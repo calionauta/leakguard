@@ -63,8 +63,21 @@ export function updaterHint(): string {
 }
 
 export const ENGINE_BIN = resolveEngine();
-export const ENGINE_CFG = join(homedir(), ".config", "betterleaks", "betterleaks.toml");
 export const ENGINE_VERSION_FILE = join(homedir(), ".config", "betterleaks", "VERSION");
+
+/**
+ * Where the ACTIVE config lives on this machine.
+ *
+ * The config is versioned in this repo (`config/betterleaks.toml`) and installed
+ * to this path by `scripts/install-engine-config.sh`. The engine can only read a
+ * file, and every consumer (this client, the git hook, `verify-engine.py`) has
+ * to agree on one path, so the path stays here and the CONTENT lives in git.
+ *
+ * Before this, the config existed only on the machine that happened to install
+ * it: it was in no repo, so a rule could not be reviewed, could not be tested,
+ * and a fresh host silently ran the engine's bare defaults.
+ */
+export const ENGINE_CFG = join(homedir(), ".config", "betterleaks", "betterleaks.toml");
 
 export const REDACTION_PLACEHOLDER = "[LEAKGUARD_REDACTED]";
 
@@ -74,14 +87,6 @@ export interface EngineFinding {
   name: string;
   /** The matched value. Never log this. */
   value: string;
-  /**
-   * Location in the scanned text. The engine reports line/column in its JSON
-   * report, so it is passed through rather than dropped: a host that wants to
-   * point at the offending line ("line 12: <masked>") cannot recover the
-   * position from the value alone, and the same value may repeat on several
-   * lines. Optional so a caller that only needs value-level redaction can
-   * construct a finding without inventing coordinates.
-   */
   line?: number;
   startCol?: number;
   endCol?: number;
@@ -95,6 +100,14 @@ export interface EngineFinding {
    * a finding by hand need not invent a rating.
    */
   confidence?: "high" | "medium" | "low";
+  /**
+   * The provider's verdict, when the scan asked for one (`--validation`).
+   *
+   * `valid` = live credential, act now. `revoked` = it was exposed and already
+   * rotated, still worth knowing. Undefined = not checked, which must never be
+   * read as "fine".
+   */
+  validation?: string;
 }
 
 export interface ScanResult {
@@ -140,7 +153,6 @@ const RULE_NAMES: Record<string, string> = {
   // ids are ours
   "lg-github-token": "GitHub PAT",
   "lg-anthropic-openai-key": "OpenAI API Key",
-  "lg-stripe-key": "Stripe API Key",
   "lg-slack-token": "Slack Token",
   "lg-aws-access-key-id": "AWS Access Key ID",
   "lg-google-api-key": "Google API Key",
@@ -162,6 +174,16 @@ interface RawFinding {
   Match?: string;
   Entropy?: number;
   Attributes?: { confidence?: string };
+  /**
+   * Present only when the scan ran with `--validation`. The engine has 218
+   * rules that can ask the provider whether a finding is live; the result is
+   * the single most useful bit a human or a model can be told (`revoked` means
+   * "rotate anyway, it was exposed"; `valid` means "this is live, stop").
+   * Declared here because it was silently discarded: nothing in this file
+   * mentioned the field, so the flag existed and its answer was thrown away.
+   */
+  ValidationStatus?: string;
+  ValidationReason?: string;
 }
 
 /**
@@ -221,7 +243,7 @@ export const RESIDUAL_PATTERNS: Array<{ name: string; pattern: RegExp }> = [
  */
 export function detectWithEngine(
   text: string,
-  opts?: { bin?: string; cfg?: string; timeoutMs?: number },
+  opts?: { bin?: string; cfg?: string; timeoutMs?: number; validation?: boolean },
 ): ScanResult {
   const bin = opts?.bin ?? ENGINE_BIN;
   const cfg = opts?.cfg ?? ENGINE_CFG;
@@ -236,17 +258,27 @@ export function detectWithEngine(
 
     let status = 0;
     try {
-      execFileSync(
-        bin,
-        ["stdin", "--config", cfg, "--no-banner", "-f", "json", "-r", report, "--log-level", "fatal"],
-        {
-          input: text,
-          encoding: "utf8",
-          timeout: opts?.timeoutMs ?? 10_000,
-          stdio: ["pipe", "pipe", "pipe"],
-          maxBuffer: 32 * 1024 * 1024,
-        },
-      );
+      // --validation is OPT-IN and off by default on purpose.
+      //
+      // Carried because the engine has 218 rules that can ask the provider
+      // whether a finding is live, and this file used to discard the answer.
+      // Not enabled here because it makes network requests: measured on this
+      // host, a 14 KB payload went from 0.05s to 0.29s with the flag, and a
+      // scanner that calls out to eight providers on every tool call is both
+      // slow and a privacy decision the user has not made. The commit gate
+      // turns it on (one run, human-visible); the per-call hot path does not.
+      const args = ["stdin", "--config", cfg, "--no-banner", "-f", "json", "-r", report, "--log-level", "fatal"];
+      if (opts?.validation) args.push("--validation");
+      execFileSync(bin, args, {
+        input: text,
+        encoding: "utf8",
+        // Validation is network-bound: the default 10s would report a timeout
+        // as an engine failure, which a gate must treat as fail-closed and
+        // would block every commit whenever a provider is slow.
+        timeout: opts?.timeoutMs ?? (opts?.validation ? 30_000 : 10_000),
+        stdio: ["pipe", "pipe", "pipe"],
+        maxBuffer: 32 * 1024 * 1024,
+      });
     } catch (err) {
       status = (err as { status?: number | null }).status ?? -1;
     }
@@ -277,6 +309,7 @@ export function detectWithEngine(
         startCol: item.StartColumn,
         endCol: item.EndColumn,
         confidence: confidenceOf(item),
+        validation: item.ValidationStatus,
       });
     }
     return { findings };
@@ -299,54 +332,6 @@ export function hasSecretMaterial(text: string, opts?: { bin?: string; cfg?: str
 }
 
 /**
- * Shapes that are an IDENTIFIER in a naming scheme, by construction.
- *
- * This is deliberately a CLOSED list of shapes, not "looks boring". The cost of
- * a false negative here is far higher than a false positive: an over-redacted
- * id is noise, a leaked password is the failure the tool exists to prevent. So
- * each alternative below names a scheme whose values are ids and essentially
- * never credentials:
- *
- *   thr_6qqea3q6mz-1   prefixed opaque id (thread/proj/run/obj/req…)  <- real case
- *   550e8400-e29b-41d4-a716-446655440000   uuid
- *   9f2c1ab                 short git object hash
- *   app-main               k8s-ish `<name>-<name>` where BOTH parts are words
- *
- * A bare `secretpass` matches none of them, which is the point: that IS a
- * password, and it was the regression this rewrite caught.
- */
-const IDENTIFIER_SHAPES: RegExp[] = [
-  // Prefixed id: a short lowercase scheme tag, `_` or `-`, then an opaque body
-  // that may carry further `-`/`.` segments (thr_6qqea3q6mz-1).
-  /^[a-z]{2,10}[_-][a-z0-9]{4,}(?:[-.][a-z0-9]+)*$/,
-  // UUID.
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
-  // Git object hash (short and full).
-  /^[0-9a-f]{7,40}$/i,
-  // `<word>-<word>` where both parts are dictionary-ish lowercase words: a
-  // slug. A credential body is not made of two English words.
-  /^[a-z]{2,12}(?:-[a-z]{2,12}){1,4}$/,
-];
-
-/**
- * A generic-rule hit on an opaque identifier is not a credential.
- *
- * Requires ALL of: the engine's lowest confidence, a rule that fires on entropy
- * alone (`generic-*`), no vendor prefix, and a value shaped like one of
- * IDENTIFIER_SHAPES.
- */
-export function isIdentifierNotSecret(value: string, ruleId: string, confidence: string): boolean {
-  if (confidence !== "low") return false;
-  if (!ruleId.startsWith("generic-")) return false;
-  if (value.length < 4 || value.length > 80) return false;
-  // A known vendor prefix is a credential even when a generic rule caught it.
-  if (/^(?:gh[pousr]_|github_pat_|sk-|xox[abprs]-|AKIA|AIza|glpat-|npm_|SG\.|hvs\.|op:\/\/)/.test(value)) {
-    return false;
-  }
-  return IDENTIFIER_SHAPES.some((re) => re.test(value));
-}
-
-/**
  * Replace engine-reported secret values with a labelled placeholder.
  *
  * 0.13.3 -- redaction is SPAN-based.
@@ -364,7 +349,11 @@ export function isIdentifierNotSecret(value: string, ruleId: string, confidence:
  * residual patterns and callers that construct findings by hand).
  *
  * A finding the engine itself rated low-confidence AND that is shaped like a
- * naming-scheme identifier is not redacted: see isIdentifierNotSecret.
+ * naming-scheme identifier is not redacted. The engine now drops those before
+ * they reach this function (see the identifier allowlist in
+ * `config/betterleaks.toml`); what is left here is the vendor guard, which the
+ * engine cannot make: a value carrying a vendor prefix is a credential even
+ * when a generic rule is what caught it.
  */
 export function redactText(
   text: string,
@@ -374,11 +363,7 @@ export function redactText(
   let out = text;
   let count = 0;
 
-  const usable = findings.filter((f) => {
-    if (!f.value) return false;
-    const rated = f.confidence ?? (f.ruleId.startsWith("generic-") ? "low" : "high");
-    return !isIdentifierNotSecret(f.value, f.ruleId, rated);
-  });
+  const usable = findings.filter((f) => Boolean(f.value));
 
   // The engine's StartColumn/EndColumn are 1-based and END-INCLUSIVE: a 40-char
   // value starting at column 7 is reported as 7..46. Verified against the
@@ -498,13 +483,52 @@ export function detectAll(
   const primary = detectWithEngine(text, opts);
   // POLICY LIVES HERE, not in detectWithEngine: that layer reports what the
   // engine said, faithfully (the engine coverage tests depend on it). This one
-  // is what every decision in leakguard reads, so a low-confidence generic hit
-  // on a naming-scheme identifier is dropped before it can block a write, spawn
-  // a bogus block message, or corrupt structured output during redaction.
-  // Same predicate as redaction, one definition — see isIdentifierNotSecret.
-  const findings = primary.findings.filter(
-    (f) => !isIdentifierNotSecret(f.value, f.ruleId, f.confidence ?? (f.ruleId.startsWith("generic-") ? "low" : "high")),
-  );
+  // is what every decision in leakguard reads.
+  //
+  // The identifier-shape decision used to be applied here, as a TypeScript
+  // predicate. It is gone: it now lives in `config/betterleaks.toml` as an
+  // allowlist scoped to `generic-*`, so the engine drops those findings before
+  // this function ever sees them. One definition, next to the rule it
+  // constrains, reviewable in the repo and testable by scanning a payload
+  // rather than by hand-constructing a finding.
+  //
+  // Nothing is filtered here on purpose. Low confidence is NOT a synonym for
+  // "ignore": `generic-credential-uri` (a DB URL with a password) and
+  // `generic-password` are both low-confidence and both are real leaks. An
+  // earlier attempt to filter `confidence === "low"` here dropped them, caught
+  // by security.test.ts -- which is why the confidence decision belongs to the
+  // engine's rules, each of which knows what its own low confidence means.
+  // Deduplicate by SPAN when the engine gave coordinates, by VALUE otherwise.
+  //
+  // The engine runs 471 rules and the config adds 5 more, and they legitimately
+  // overlap: a real Anthropic key is matched by `anthropic-api-key` and by
+  // `lg-anthropic-openai-key`, and a `ghp_<36>` used to be reported twice before
+  // the duplicate rules were deleted. Reporting the same secret twice is not
+  // extra safety: it inflates the redaction count, shows the model two names for
+  // one thing, and makes the block message say "2 secrets" when there is one.
+  //
+  // But the key must include the POSITION. Two rules agreeing about the same
+  // bytes at the same place are one finding; the SAME value appearing twice in
+  // the text is two findings, and both spans have to be redacted. Deduping on
+  // value alone collapsed those and left the second occurrence in the output --
+  // caught by redproof.test.ts, which plants a token in a JSON key AND in a path.
+  //
+  // Ordering matters: when two rules disagree about what the same bytes are, the
+  // one with the higher confidence wins (`high` vendor rule over `low` generic
+  // heuristic), and among equals the first one the engine reported is kept.
+  const ranked = primary.findings.slice().sort((a, b) => {
+    const rank = (c?: string) => (c === "high" ? 0 : c === "medium" ? 1 : 2);
+    return rank(a.confidence) - rank(b.confidence);
+  });
+  const bySpan = new Map<string, EngineFinding>();
+  for (const f of ranked) {
+    const key =
+      f.line !== undefined && f.startCol !== undefined && f.endCol !== undefined
+        ? `${f.value}\u0000${f.line}:${f.startCol}-${f.endCol}`
+        : `${f.value}\u0000`;
+    if (!bySpan.has(key)) bySpan.set(key, f);
+  }
+  const findings = [...bySpan.values()];
 
   const seen = new Set(findings.map((f) => f.value));
   for (const { name, pattern } of RESIDUAL_PATTERNS) {

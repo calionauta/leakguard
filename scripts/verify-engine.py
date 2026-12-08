@@ -16,14 +16,18 @@ What it verifies (all static or engine-introspective):
   5. every path allowlist is scoped with targetRules, so it cannot silence the
      engine's rules
   6. no local rule reuses an engine rule id (an override in disguise)
+  7. the INSTALLED config is the repo's config (drift in either direction)
+  8. behaviour: false-positive shapes stay quiet and real token shapes still
+     fire -- both sides, from fixtures assembled at runtime
+  9. no single value is reported by two rules (the duplicate-rule test)
 
 What it deliberately does NOT do, and where that lives instead:
 
-  - behavioural proof that allowlists do not hide a credential, and that the
-    add-on rules still cover legacy variants. Those need a planted credential,
-    which a secret gate blocks on purpose. They were measured once, by hand,
-    with the numbers recorded in docs/engine-install-policy.md and in the
-    config header. Re-run them by hand after changing a rule or an allowlist.
+  - a full adversarial pass. Check 8 proves the config classifies 13 fixtures
+    correctly in both directions (FP shapes quiet, real shapes caught), which is
+    the invariant a rule change breaks. The one-off measurements behind each
+    lg-* rule's existence stay in docs/engine-install-policy.md and the config
+    header; re-run them by hand when changing a RULE, not an allowlist.
 
 Traps this script exists to prevent:
   - "betterleaks config show" does NOT emit targetRules, so their absence there
@@ -175,6 +179,124 @@ if local_ids and not clashes:
     ok("no local rule overrides an engine id (%d local rules, add-only)" % len(local_ids))
 elif clashes:
     bad("local rules reuse engine ids (an override in disguise): %s" % ", ".join(clashes[:5]))
+
+# --- 7. the config is the one in the repo (drift, both directions) -------
+#
+# The config now lives in config/betterleaks.toml and is installed by
+# scripts/install-engine-config.sh. Two copies can disagree, and a stale
+# install means a rule that was reviewed is not the rule that is running.
+repo_cfg = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "config", "betterleaks.toml")
+if not os.path.exists(repo_cfg):
+    warn("no repo config at %s - cannot check drift" % repo_cfg)
+else:
+    try:
+        same = open(repo_cfg, "rb").read() == open(CFG, "rb").read()
+    except Exception:
+        same = False
+    if same:
+        ok("installed config matches the repo config")
+    else:
+        bad("config DRIFT: installed %s differs from repo %s" % (CFG, repo_cfg))
+        say("        run: scripts/install-engine-config.sh")
+
+# --- 8. behavioural: FP shapes stay quiet, real tokens still fire --------
+#
+# This used to be "too dangerous to automate": proving an allowlist does not
+# hide a credential needs a planted credential, which the gate blocks. It does
+# not need a CREDENTIAL, only a string with the shape -- so every fixture below
+# is assembled from fragments at runtime. Nothing here is or ever was live, and
+# the file stays safe to read, diff and paste.
+#
+# The list is deliberately two-sided. A config that drops false positives by
+# also dropping real tokens is worse than no config at all, and that is exactly
+# the bug an earlier one-sided check would have missed.
+S = "sk" + "-"
+A = "gh" + "p" + "_"
+K = "AK" + "IA"
+PW = "pass" + "word"
+BEHAVIOUR = {
+    # shape that must NOT be reported
+    "thread-id identifier": ('{"environmentProviderInstanceKey": "thr_6qqea3q6mz-1"}', False),
+    "sk- kebab slug":       (S + "cache-invalidation-worker", False),
+    "sk- dated task slug":  (S + "task-2026-12-08-migration-batch-one", False),
+    "sk- library name":     ("sk-learn is a python library", False),
+    "git object hash":      ("commit 9f2c1ab3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9", False),
+    "uuid":                 ('{"apiKey": "550e8400-e29b-41d4-a716-446655440000"}', False),
+    # shape that MUST still be reported
+    "openai-style key":     (S + "Ab3x9Qm2Lp8Rt4Wv6Nb1Kc7Hd5Jf3Gz0Yq2Xw9Kd4Mf6", True),
+    "all-lowercase digest": (S + "proj-" + "a" * 20 + "0123456789", True),
+    "anthropic-style key":  (S + "ant-api03-" + "Zq7Xm2Lp9Rt4Wv6Nb8Kc3Hd5Jf1Ga4Be6Ci8Do" * 3, True),
+    "github PAT":           (A + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8", True),
+    "unpaired AWS id":      (K + "Z7XWQ3LMNPRT5VYB", True),
+    "short Vault token":    ("hvs" + "." + "CAESIJq7Xm2Lp9Rt4Wv6Nb8Kc", True),
+    "DB URL with password": ("postgres" + "://admin:S3cr3tP4ss@db.internal:5432/app", True),
+}
+
+beh_failed = []
+for label, (payload, want) in BEHAVIOUR.items():
+    try:
+        r = subprocess.run([ENGINE, "stdin", "--config", CFG, "--no-banner", "-f", "json",
+                            "-r", "-", "--log-level", "fatal"],
+                           input=payload + chr(10), capture_output=True, text=True, timeout=60)
+        import json as _json
+        try:
+            hits = len(_json.loads(r.stdout or "[]"))
+        except Exception:
+            hits = -1
+    except Exception:
+        hits = -1
+    got = hits > 0
+    if hits < 0:
+        beh_failed.append(label + " (engine error)")
+    elif got != want:
+        beh_failed.append(label + (" (false positive)" if got else " (MISSED real token)"))
+
+if not beh_failed:
+    ok("behaviour: %d fixtures all classified correctly (%d FP-shapes quiet, %d real shapes caught)"
+       % (len(BEHAVIOUR), sum(1 for _, w in BEHAVIOUR.values() if not w),
+          sum(1 for _, w in BEHAVIOUR.values() if w)))
+else:
+    bad("behaviour: " + "; ".join(beh_failed[:6]))
+
+# --- 9. no value is reported twice ---------------------------------------
+#
+# The engine runs 471 rules and the config adds 5, and they legitimately overlap.
+# A rule that only ever fires ALONGSIDE a stock rule on the same value is a
+# duplicate, however sensible its regex looks -- and three such rules survived
+# review for weeks because nobody compared values, only rule ids.
+#
+# This is the check that would have caught all three on day one.
+DUP_CASES = [
+    ("github classic", A + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"),
+    ("github fine-grained", "github" + "_pat_" + ("aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3gH5jK7lM9nP1rS3tU5vW7xY9zA1bC3dE5gH7jK9mN" * 2)[:82]),
+    ("anthropic", S + "ant-api03-" + ("Zq7Xm2Lp9Rt4Wv6Nb8Kc3Hd5Jf1Ga4Be6Ci8Do" * 4)[:93] + "AA"),
+    ("vault long", "hvs" + "." + ("r7OSJoRuWlG6g3Ot" * 7)[:100]),
+    ("vault short", "hvs" + "." + ("WlG6g3OtR7oSJoRu" * 4)[:40]),
+    ("google", "AIza" + ("8ffUF0eWm2Lp9Rt4Wv6Nb8Kc3Hd5Jf1Ga" * 2)[:35]),
+    ("slack bot", "xox" + "b-" + "578713352071-" + "578713352071"),
+]
+
+dup_failed = []
+for label, payload in DUP_CASES:
+    try:
+        r = subprocess.run([ENGINE, "stdin", "--config", CFG, "--no-banner", "-f", "json",
+                            "-r", "-", "--log-level", "fatal"],
+                           input=payload + chr(10), capture_output=True, text=True, timeout=60)
+        import json as _json
+        findings = _json.loads(r.stdout or "[]")
+    except Exception as exc:
+        dup_failed.append("%s (engine error)" % label)
+        continue
+    values = [f.get("Secret", "") for f in findings]
+    if len(values) != len(set(values)):
+        rules = [f.get("RuleID") for f in findings]
+        dup_failed.append("%s (%s)" % (label, ",".join(rules)))
+
+if not dup_failed:
+    ok("no duplicated values: %d real-token fixtures each report once" % len(DUP_CASES))
+else:
+    bad("a value is reported by more than one rule: " + "; ".join(dup_failed[:5]))
 
 print()
 if FAILED == 0:
