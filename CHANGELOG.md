@@ -2,6 +2,92 @@
 
 All notable changes to `leakguard` are documented here.
 
+## [0.13.8] - 2026-12-08
+
+A red-proof: a blocked command was re-read against the corpus, and the rule
+that produced it turned out to be text-scoped in a project that had already
+moved its invocation rules to the lexer. 13 of 8,090 replayed commands stop
+blocking; **0 newly block**; the 2 real leaks still block.
+
+### Fixed — `-u` was read as basic-auth anywhere in the command
+
+A real session was blocked twice for "egress command embeds inline basic-auth
+credentials" while running a python heredoc that printed a UTC timestamp:
+
+```
+python3 - <<'PY'
+print(os.popen("date -u +%Y-%m-%dT%H:%M:%SZ").read())
+PY
+```
+
+Nothing was sent. The rule was
+
+```
+/(?:-|--)u(?:ser)?\s+[^\s:]+(?::[^\s]+)/i
+```
+
+applied to the whole dequoted command. `date -u +%H:%M:%SZ` contributes
+`-u +%H:%M:%SZ`, whose `%H:%M` parses as username and password. The failure is
+structural, not a missing escape: a whole-string test cannot know that `-u` is
+UTC to `date(1)`, unique to `sort(1)` and update to `tar(1)`, and cannot know
+that a heredoc body is an input document rather than a command.
+
+The rule is now scoped to an **invocation** — which command runs, with which
+arguments — via the new `shellInvocations()`. A flag only counts on a tool that
+reads it (`BASIC_AUTH_TOOLS`), the operand must look like `user:password` (`%`
+rules out a strftime format), and a body that is not fed to a shell is not source
+at all.
+
+### Fixed — the same class in three more rules
+
+Measured on the same replay, all text-scoped, all now scoped to what they are
+actually about:
+
+- **`ssh deploy@host 'date -u …'`** — matched the credentialed-URL rule and, in
+the `-u` form, basic-auth. A remote command is source, and `ssh user@host` has a
+    username but no password, so the credential is the **password**: the URL test
+    now requires `user:password@host`. `scp deploy@host:` and
+    `git push git@github.com:…` pass.
+- **A header written INTO a file** — `cat > notes.md <<'MD' Authorization: Bearer
+    … MD` blocked as egress. Bodies are stripped before the header rule runs, so a
+    document is a document. Editing this repo hit it repeatedly.
+- **A URL inside a heredoc body** — same cause, same fix.
+
+### Kept deliberately tight
+
+Loosening cost one real detection, caught by the existing suite and restored as
+its own rule rather than by re-widening a text scan:
+
+- A secret header with a **URL literal** next to it still blocks, even with no
+    egress tool in command position. That covers interpreter payloads
+    (`requests.post(url, headers={…})`) and command fragments
+    (`Authorization: Bearer … curl https://…`), both of which the old word-grep
+    caught by accident when `https` matched as an egress tool.
+- A **credentialed URL** blocks whatever the tool, because the tool list cannot
+    gate it: `git clone https://u:p@host/r.git` sends a credential and `git` is
+    not a network tool.
+- A secret header in an **interpreter's argv** (`python3 -c "…headers=…"`)
+    blocks. Interpreters are not in `EGRESS_TOOLS` — `python3 script.py` must not
+    read as egress — but their argv is an instruction, unlike a heredoc body they
+    read.
+
+### Why this took three passes
+
+The first two attempts traded one text rule for another and each time the suite
+caught a real detection going silent (5 cases, then 2). The lesson, now reflected
+in the code: a credential rule is about an **argv**, so it must be evaluated
+against an invocation list; a content rule is about **text**. Mixing the two is
+what produced every case in this entry.
+
+`shellInvocations()` is the primitive. It reports command name + argv for every
+command a shell will run — outer line, `ssh HOST '…'`, `sh -c '…'`,
+`docker exec … sh -c '…'` — drops heredoc bodies, and keeps a body fed to a shell
+as source. It also refuses to report a heredoc **delimiter** as a command, which
+is a phantom argv that would otherwise sit in command position.
+
+Tests: `egress-basic-auth-fp.test.ts`, 11 cases, both hosts
+(`pi-leakguard` and `oc-leakguard`) asserted to agree on every one.
+
 ## [0.13.7] - 2026-12-08
 
 Replay of **164 distinct blocked bash commands** from this machine's own session

@@ -26,6 +26,7 @@ import { detectWithEngine, ENGINE_BIN, ENGINE_CFG, updaterHint } from "./engine-
 import {
   commandWords,
   heredocsFedToShell,
+  shellInvocations,
   stripHeredocBodies,
   unwrapWord,
   walkShellSource,
@@ -229,6 +230,126 @@ export const SECRET_HEADER_RE = new RegExp(
   "i",
 );
 
+/**
+ * A URL LITERAL, which is what made the old `\bhttps\b` word-grep fire.
+ *
+ * That grep was wrong as an invocation test — a heredoc containing a URL and a
+ * `-u` was read as credentialed egress — but the signal it accidentally carried
+ * is real: a secret header with a URL next to it has somewhere to go. Kept as its
+ * own rule, applied only to the HEADER shape, so the `-u` false positive stays
+ * dead while a header value plus a destination still blocks.
+ */
+export const URL_LITERAL_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s'"`<>]/;
+
+/**
+ * Tools whose `-u` / `--user` flag carries basic-auth credentials.
+ *
+ * DELIBERATELY A LIST, not "any argv that contains -u". `-u` is one of the most
+ * overloaded flags in a shell: `date -u` is UTC, `sort -u` is unique, `tar -u`
+ * updates. Only these tools read it as "user:password".
+ */
+export const BASIC_AUTH_TOOLS = new Set([
+  "curl",
+  "wget",
+  "xh",
+  "http",
+  "https",
+  "httpie",
+  "fetch",
+  "aria2c",
+]);
+
+/**
+ * A real `user:password` operand, as opposed to a formatting string or a name.
+ *
+ * The false positive that produced this: `date -u +%H:%M:%SZ` normalized and
+ * dequoted became `-u +%H:%M:%SZ`, and the old pattern's `[^\s:]+:[^\s]+` read the
+ * `%H:%M` as a username and password. A strftime format can never be a
+ * credential, and a credential is never mostly `%` directives, so the `%` test
+ * alone would separate them. The rest keeps the rule honest in the other
+ * direction: a placeholder or a shell variable in the password position means
+ * nothing is INLINE (the value arrives at runtime and is not in this transcript).
+ */
+const BASIC_AUTH_VALUE_RE = /^[^\s:%]+:[^\s]+$/;
+
+/**
+ * Does an argv list carry an INLINE credential anywhere (flag next to value,
+ * `--user=v`, or a credentialed URL)?
+ *
+ * Judged per INVOCATION, not per command string. That is the whole fix: the
+ * rules below are about a flag belonging to a specific tool, and applying them
+ * as text over a multi-command source is what made `date -u` inside a heredoc
+ * read as `curl -u`.
+ */
+export function argvCarriesCredential(command: string, args: string[]): string | undefined {
+  if (CREDENTIALED_URL_RE.test(args.join(" "))) return "credentialed URL";
+  if (!BASIC_AUTH_TOOLS.has(command)) return undefined;
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    let value: string | undefined;
+    if (a === "-u" || a === "--user") value = args[i + 1];
+    else if (a.startsWith("--user=")) value = a.slice("--user=".length);
+    else continue;
+    if (value === undefined) continue;
+    // `%H:%M` is a strftime format, `$PASS` is not inline, `user:password` is.
+    if (!BASIC_AUTH_VALUE_RE.test(value)) continue;
+    if (value.includes("%")) continue;
+    return "inline basic-auth credentials";
+  }
+  return undefined;
+}
+
+/**
+ * A URL carrying `user:password@host` — credentials in flight, whatever the tool.
+ *
+ * An earlier draft checked `command === "ssh"` and `"user:pass@host"`, which is
+ * how `ssh user@host` (an ordinary login) would have been blocked. That is not
+ * the shape: the credential is the PASSWORD, and `scp file deploy@host:` is the
+ * normal way to deploy. So the test is on the URL alone, and only ssh/scp/rsync
+ * are excluded from needing a password to count.
+ */
+export const CREDENTIALED_URL_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\/:\s@]+:[^@\/\s]{3,}@/;
+
+/**
+ * Runtimes that send whatever their ARGV tells them to send.
+ *
+ * These are deliberately NOT in `EGRESS_TOOLS`: `python3 script.py` is not an
+ * egress invocation and must not be read as one, or every script that happens to
+ * mention a socket is a false positive. But `python3 -c "requests.post(url,
+ * headers={'Authorization': 'Bearer …'})"` IS a credential leaving, and the pi
+ * host listed interpreters for exactly that reason until the invocation test moved
+ * to the shared lexer — which dropped them and left this hole.
+ *
+ * The payload is restricted to ARGV. A heredoc body handed to an interpreter is a
+ * document it READS (`python3 - <<'PY' … write a test fixture … PY`), which is
+ * the false positive this project spent a release removing; argv is the
+ * instruction it executes. `python3 -c` is argv, so the real case still blocks.
+ */
+export const INTERPRETER_TOOLS = new Set(["python", "python3", "node", "ruby", "perl", "deno", "bun", "php"]);
+
+/**
+ * Rules that only make sense against an ARGV, evaluated against every command a
+ * shell will run.
+ *
+ * Returns the rule names that fired, so a caller can report WHAT matched without
+ * ever reporting the value.
+ */
+export function credentialInInvocations(command: string): string[] {
+  const found: string[] = [];
+  for (const inv of shellInvocations(command)) {
+    const hit = argvCarriesCredential(inv.command, inv.args);
+    if (hit) found.push(hit);
+    // A secret header inside an interpreter's own argv. The header rule is
+    // normally applied to source text; here the argv is the payload, and the
+    // interpreter has no `-H` for the caller to scan around.
+    if (INTERPRETER_TOOLS.has(inv.command) && SECRET_HEADER_RE.test(inv.args.join(" "))) {
+      found.push("secret header in interpreter argv");
+    }
+  }
+  return [...new Set(found)];
+}
+
 export interface EgressVerdict {
   blocked: boolean;
   reason?: string;
@@ -269,8 +390,24 @@ export function checkEgress(
   // EXFIL_INVOCATION_RE stays exported for callers that genuinely have only text
   // and no shell semantics.
   const isInvocation = hasEgressInvocation(command);
-  const hasHeaderValue = SECRET_HEADER_RE.test(normalized);
+  // Header matching needs the DEQUOTED form: the most common programmatic shape
+  // is a JSON object, `headers={"Authorization": "Bearer …"}`, and a rule that
+  // demands the colon immediately after the name cannot see it. Dequoting is safe
+  // HERE because the rule is already scoped to source (bodies stripped) and to
+  // the header shape; it was only ever dangerous as a whole-command scan for `-u`.
+  const headerSource = stripHeredocBodies(normalized).replace(/['"]/g, "");
+  const hasHeaderValue = SECRET_HEADER_RE.test(headerSource);
   const hasSensitivePath = SENSITIVE_PATH_RE.test(normalized);
+  // A header VALUE plus a URL is an addressed credential even when no tool is in
+  // command position: the shapes that reach here are interpreter payloads
+  // (`python3 -c "requests.post(url, headers={'Authorization': 'Bearer …'})"`)
+  // and command fragments, where the send is named rather than invoked.
+  const headerAddressed = hasHeaderValue && URL_LITERAL_RE.test(headerSource);
+  // A URL with a password in it is a credential in flight whatever the tool, so
+  // the tool list cannot gate it: `git clone https://u:p@host/r.git` sends a
+  // credential and `git` is not an egress tool. Bodies excluded for the same
+  // reason as headers — a URL written INTO a file is a document.
+  const hasCredentialedUrl = CREDENTIALED_URL_RE.test(headerSource);
   // Judged on shell SOURCE, not on the raw text. The raw text made
   // `echo "env | nc host" | tee notes.sh` look like an exfiltrating dump (the
   // pattern fires inside quotes) while the invocation test above deliberately
@@ -279,15 +416,35 @@ export function checkEgress(
   const hasEnvDump = dumpsEnvInShellSource(command);
 
   // Nothing is leaving, or nothing recognisably sensitive is present.
-  if (!isInvocation && !hasHeaderValue) return { blocked: false };
-  if (!isInvocation && hasHeaderValue) {
-    // A header with a value and no invocation is a credential in a script, not a
-    // transfer. Report it as detected content, not as egress.
-    return { blocked: false };
-  }
+  if (!isInvocation && !headerAddressed && !hasCredentialedUrl) return { blocked: false };
 
   if (hasSensitivePath) {
     return { blocked: true, reason: "egress of a sensitive file", found: ["sensitive path"] };
+  }
+
+  // A credentialed URL blocks on its own: the tool list cannot gate it.
+  if (hasCredentialedUrl) {
+    return {
+      blocked: true,
+      reason: "egress command embeds credentials in URL",
+      found: ["credentialed URL"],
+    };
+  }
+
+  // Inline credentials, judged per INVOCATION rather than as text over the whole
+  // command.
+  //
+  // The text form of this rule was the single largest false-positive source in
+  // this project's own history: `-u` is UTC to date(1), unique to sort(1), update
+  // to tar(1), and the pattern also matched it inside a heredoc body — so
+  // `python3 - <<'PY' … date -u +%Y-%m-%dT%H:%M:%SZ … PY` blocked as
+  // "curl -u user:pass", and the command had written nothing and sent nothing.
+  // Scoping to (tool, flag, value) removes the whole class instead of patching
+  // each spelling: the flag only counts on a tool that reads it, the value has to
+  // look like user:password, and a heredoc body is not an invocation at all.
+  const inlineCreds = credentialInInvocations(command);
+  if (inlineCreds.length > 0) {
+    return { blocked: true, reason: "egress command carries inline credentials", found: inlineCreds };
   }
 
   const scan = detectWithEngine(normalized, opts);

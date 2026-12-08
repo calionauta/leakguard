@@ -29,7 +29,16 @@ import {
 // in core/egress.ts and is lexer-based; importing it here rather than keeping a
 // second binding is the whole point of 0.13.4 — two copies of one rule is how
 // the hosts drifted apart in the first place.
-import { hasEgressInvocation } from "./core/egress.js";
+//
+// 0.13.8: the argv-scoped credential rules (inline basic-auth, credentialed URL)
+// are imported for the same reason. The whole-command text versions that used to
+// live in this file are what blocked `date -u` inside a heredoc.
+import {
+  credentialInInvocations,
+  CREDENTIALED_URL_RE,
+  hasEgressInvocation,
+  URL_LITERAL_RE,
+} from "./core/egress.js";
 
 export interface PathPattern {
   name: string;
@@ -1696,10 +1705,32 @@ export const EGRESS_TOOLS = new Set([
 ]);
 
 // A URL that embeds credentials (user:pass@host) is always egress-secret.
-export const CREDENTIALD_URL_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^:\/\s]+:[^@\/\s]{3,}@/;
+// One definition, in core/, because the two hosts must agree on it.
+export { CREDENTIALED_URL_RE };
+/** Old spelling, kept because callers and tests import it by this name. */
+export const CREDENTIALD_URL_RE = CREDENTIALED_URL_RE;
 
-// Basic-auth inline flag: -u user:pass / --user user:pass
-export const BASIC_AUTH_FLAG_RE = /(?:-|--)u(?:ser)?\s+[^\s:]+(?::[^\s]+)/i;
+/**
+ * Inline basic-auth, judged on the ARGV of the tool that owns the flag.
+ *
+ * REIMPLEMENTED IN core/egress.ts — `argvCarriesCredential`. What used to live
+ * here was
+ *
+ *   /(?:-|--)u(?:ser)?\s+[^\s:]+(?::[^\s]+)/i
+ *
+ * tested against the whole dequoted command. `-u` is a flag of many unrelated
+ * tools (`date -u`, `sort -u`, `tar -u`), and the whole-command test also matched
+ * it inside heredoc bodies, so a python script containing
+ * `date -u +%Y-%m-%dT%H:%M:%SZ` blocked as "egress embeds inline basic-auth
+ * credentials" while nothing was sent. `date -u +%H:%M:%SZ` even parsed `%H` as
+ * the username and `%M` as the password, which is what made it look credible.
+ *
+ * The name is kept exported for callers that only have text and no shell
+ * semantics, but its meaning is narrowed: a `-u`/`--user` flag IMMEDIATELY
+ * followed by a `user:password`-shaped operand. It cannot know the tool, so it is
+ * advisory — `checkEgressSecrets` uses the argv form.
+ */
+export const BASIC_AUTH_FLAG_RE = /\s-u(?:ser)?\s+(?:[^\s:%=${]+:[^\s%$]+)/;
 
 // Secret-bearing HTTP headers in egress payloads.
 //
@@ -1728,30 +1759,65 @@ export const SECRET_HEADER_RE = new RegExp(
  * Conservative by design to avoid false positives: only blocks when a secret
  * is clearly present (credentialed URL, basic-auth flag, secret header, or a
  * high-entropy/known secret value/assignment).
+ *
+ * EVERY TEXT RULE HERE IS SCOPED TO SOURCE, NOT TO THE WHOLE STRING.
+ *
+ * This function used to test three patterns against the whole command, and that
+ * one choice produced the false positives this release exists to remove:
+ *
+ *   `python3 - <<'PY' … date -u +%Y-%m-%dT%H:%M:%SZ … PY`
+ *   `sed -n '355,570p' core/shell-lex.ts`   (the `-n`, not a credential)
+ *   `for f in *.jsonl; do … done` inside a heredoc containing a URL
+ *
+ * A heredoc body is an INPUT DOCUMENT, not a command; `-u` there belongs to
+ * whatever the body talks about. The invocation side of this file already knew
+ * that (0.13.3 replaced the invocation regex with the lexer for exactly this
+ * reason) while the credential side still scanned raw text.
+ *
+ * So: headers are matched on source with heredoc bodies dropped, and the two
+ * argv rules (inline basic-auth, credentialed URL) come from core/egress.ts,
+ * judged per invocation. What remains on the raw string is the engine scan —
+ * that one is deliberately about CONTENT, because a credential inside a heredoc
+ * body that is piped somewhere is still a credential leaving.
  */
 export function checkEgressSecrets(command: string): string | undefined {
-  const normalized = command.normalize("NFKC").replace(/\\(.)/g, "$1").replace(/['\"]/g, "");
-  const lower = normalized.toLowerCase();
+  const normalized = command.normalize("NFKC").replace(/\\(.)/g, "$1");
 
-  const hasEgressTool = [...EGRESS_TOOLS].some((t) => containsWord(lower, t));
-  if (!hasEgressTool) return undefined;
+  // SOURCE, not raw text: a heredoc body is an input document. Quoting removed,
+  // because the common programmatic shape is a JSON object
+  // (`headers={"Authorization": "Bearer …"}`) that a "colon right after the name"
+  // rule cannot see.
+  const headerSource = stripHeredocBodies(normalized).replace(/['"]/g, "");
+  const hasHeaderValue = SECRET_HEADER_RE.test(headerSource);
+  // A URL with a password in it is a credential in flight whatever the tool:
+  // `git clone https://u:p@host/r.git` sends one, and `git` is not an egress tool.
+  // Bodies are already stripped, so a URL written into a file stays a document.
+  const hasCredentialedUrl = CREDENTIALED_URL_RE.test(headerSource);
+  // A header VALUE with a URL next to it is an addressed credential even when no
+  // egress tool is in command position — an interpreter payload, or a command
+  // fragment. Without this, `requests.post(url, headers={…})` and
+  // `Authorization: Bearer … curl https://…` both went silent.
+  const headerAddressed = hasHeaderValue && URL_LITERAL_RE.test(headerSource);
 
-  // Credentialed URL in the egress target (user:pass@host)
-  if (CREDENTIALD_URL_RE.test(normalized)) {
-    return "egress command embeds credentials in URL (possible secret exfiltration)";
+  // No egress tool, no addressed header and no credentialed URL: nothing is
+  // leaving. The lexer decides the invocation, not a word grep —
+  // `cat references/data.txt` is not an invocation of `nc`.
+  if (!hasEgressInvocation(command) && !headerAddressed && !hasCredentialedUrl) return undefined;
+
+  // Per-invocation rules: credentialed URL, inline basic-auth, header in an
+  // interpreter's argv.
+  const inline = credentialInInvocations(command);
+  if (inline.length > 0) {
+    return `egress command carries ${inline.join(" and ")}`;
   }
 
-  // Inline basic-auth flag: -u user:pass / --user user:pass
-  if (BASIC_AUTH_FLAG_RE.test(normalized)) {
-    return "egress command embeds inline basic-auth credentials";
-  }
-
-  // Secret-bearing HTTP headers (Authorization:, X-Api-Key:, etc.)
-  if (SECRET_HEADER_RE.test(normalized)) {
+  // Secret-bearing HTTP headers (Authorization:, X-Api-Key:, etc.).
+  if (hasHeaderValue) {
     return "egress command sends secret-bearing HTTP header";
   }
 
-  // High-entropy / known secret value or assignment in the payload
+  // High-entropy / known secret value or assignment in the payload. Content, not
+  // argv: a heredoc body piped into an egress tool still carries what it carries.
   if (commandHasSecret(command)) {
     return "egress command carries secret-looking material in its payload";
   }

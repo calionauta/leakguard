@@ -505,6 +505,58 @@ export function shellSourceSegments(command: string): string[] {
 }
 
 /**
+ * The commands a shell will RUN, with their arguments, heredoc bodies handled.
+ *
+ * This is the shape a text rule should be applied to when it is about an
+ * INVOCATION rather than about content — an argv, not a document. The
+ * distinction is what a `-u` false positive comes from: in argv it is a flag of
+ * the command that owns it, in a heredoc body it is `date -u`.
+ */
+export interface Invocation {
+  /** Command name, path and `.exe` stripped, lowercased. */
+  command: string;
+  /** Its own arguments, quoting removed, up to the next separator. */
+  args: string[];
+}
+
+/**
+ * Every command invocation a shell will run, in order, one entry per command
+ * position rather than one per segment.
+ *
+ * `commandWords` already returns command positions; this flattens them across
+ * the whole walk (outer line, `ssh HOST '…'`, `sh -c '…'`, `docker exec … sh -c
+ * '…'`) so a rule can ask "which commands run, and with what arguments" without
+ * re-deriving the walk. Heredoc bodies are dropped: a body is read by whichever
+ * command the heredoc was attached to, and is judged as that command's input, not
+ * as a set of invocations of its own.
+ *
+ * A heredoc fed to a SHELL is source and is walked; its body's commands appear
+ * here as real invocations.
+ */
+export function shellInvocations(command: string): Invocation[] {
+  const out: Invocation[] = [];
+  const collect = (source: string) => {
+    // A heredoc delimiter is not a command. `bash <<'SH' … SH` leaves the closing
+    // `SH` in command position after the body is stripped, and reporting it as an
+    // invocation would make every rule that scans invocations see a phantom argv.
+    const delimiters = new Set(
+      [...source.matchAll(/<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/g)].map((m) => m[2]!),
+    );
+    for (const segment of shellSourceSegments(stripHeredocBodies(source))) {
+      for (const { word, args } of commandWords(segment)) {
+        const target = unwrapWord(word, args);
+        const name = basename(target.word);
+        if (delimiters.has(name) || delimiters.has(name.toUpperCase())) continue;
+        out.push({ command: name.toLowerCase(), args: target.args });
+      }
+    }
+  };
+  collect(command);
+  for (const body of heredocsFedToShell(command)) collect(body);
+  return out;
+}
+
+/**
  * Does this shell source run a shell that would read a heredoc fed to it?
  *
  * Split out of heredocsFedToShell so the outer line and every remote/dispatched
