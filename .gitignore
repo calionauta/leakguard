@@ -4,3 +4,6 @@ dist/
 .DS_Store
 .zed/
 stelow.json
+!.engram/
+.engram/*
+!.engram/config.json

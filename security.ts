@@ -613,8 +613,23 @@ export function resolvePath(cwd: string, path: string): string {
   }
 }
 
+/**
+ * Templates that are committed to a repo by convention.
+ *
+ * `.env.example`, `.env.sample`, `.env.template` and `.env.dist` are the shapes
+ * `.gitignore` files are written around: they hold placeholder names for other
+ * people to copy, which is why they are tracked while `.env` is not. Reading one
+ * is ordinary work ("what variables does this project need?"), and blocking it
+ * gives the agent no legal move for the most common onboarding question there is.
+ *
+ * Narrow on purpose: this is an exact-name list, not a `.env.*` wildcard, because
+ * `.env.production` and `.env.local` hold real values.
+ */
+const COMMITTED_ENV_TEMPLATES = /\.env\.(?:example|sample|template|dist)$/i;
+
 export function checkPathSensitivity(path: string): { matched: boolean; pattern?: PathPattern } {
   const normalized = normalizePath(path);
+  if (COMMITTED_ENV_TEMPLATES.test(normalized)) return { matched: false };
 
   for (const pattern of SENSITIVE_PATH_PATTERNS) {
     if (pattern.pattern.test(normalized)) {
@@ -836,6 +851,21 @@ function reducesDumpToCount(segment: string): boolean {
   if (pieces.length < 2) return false;
 
   const last = pieces[pieces.length - 1]!;
+  // A count/names sink does not print the dump. Both shapes below were checked
+  // against a real shell, not assumed, and both are the remedy the block message
+  // itself offers ("Need a count, a yes/no, or the key NAMES?").
+  //
+  //   env | wc -l                 a count
+  //   env | grep -o '^ENGRAM'     the NAMES only
+  //   env | cut -d= -f1           the NAMES only
+  //   env | sort                  reorders the dump  -> still a dump
+  //   env | grep -i secret        prints VALUES     -> still a dump
+  //
+  // Measured: `printenv | grep -o '^ENGRAM[A-Z_]*'` and `env | cut -d= -f1` were
+  // blocked while the same message recommended them, which is the failure mode
+  // this project keeps paying for -- advice that the enforcement contradicts.
+  if (reducesToNamesOnly(last)) return true;
+
   // The sink stage must be a BARE `wc` invocation. Anything else in it might
   // print the dump regardless of `wc`: `env | (wc -l; env)` printed everything
   // and `env | wc -l | cat` stacked another stage. Reject shell syntax outright
@@ -853,6 +883,50 @@ function reducesDumpToCount(segment: string): boolean {
   // printing it, but only line/word counts are what the message offers, and
   // keeping the set tiny is what stops this from becoming a hole.
   return sink.args.some((a) => a === "-l" || a === "-w");
+}
+
+/**
+ * Does this pipeline stage emit variable NAMES only, never values?
+ *
+ * Deliberately two verbs, judged on their parsed operands rather than on the
+ * text, because the text is where the mistakes live:
+ *
+ *   grep -o '^[A-Z_]*='        anchored, no wildcard before the `=`
+ *   grep -o '^ENGRAM[A-Z_]*'   a prefix, no `=` at all
+ *   cut -d= -f1                field 1, no byte range and no second field
+ *
+ * `grep -o 'secret'` prints the VALUE of a matching line's text, so it is not a
+ * names-only sink; `grep -i secret` is not `-o` at all and prints whole lines.
+ * Anything unrecognised returns false, which keeps the dump blocked.
+ */
+function reducesToNamesOnly(last: string): boolean {
+  if (/[;&|<>()`]/.test(last)) return false;
+
+  const sink = commandWords(last).find((w) => !SHELL_KEYWORDS.has(w.word));
+  if (!sink) return false;
+  const base = sink.word.split("/").pop() ?? sink.word;
+  const args = sink.args;
+
+  if (base === "grep" || base === "egrep") {
+    if (!args.some((a) => /^-[a-zA-Z]*o[a-zA-Z]*$/.test(a) || a === "--only-matching")) return false;
+    // The pattern is the first non-flag operand. `isNamesOnlyPattern` already
+    // encodes what "names only" means for a grep pattern, and is shared with the
+    // sensitive-path layer precisely so the two cannot drift.
+    const pattern = args.find((a) => !a.startsWith("-"));
+    return pattern !== undefined && isNamesOnlyPattern(pattern);
+  }
+
+  if (base === "cut") {
+    // `cut -d= -f1`: field 1 of a `NAME=value` line is the name. `-c` selects
+    // CHARACTERS, which reaches past the `=` whatever the field list says, so it
+    // is rejected outright; `-f1-2` / `-f1,2` include the value side.
+    if (args.some((a) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a))) return false;
+    const at = args.findIndex((a) => a === "-f");
+    const field = args.find((a) => /^-f./.test(a))?.slice(2) ?? (at === -1 ? undefined : args[at + 1]);
+    return field === "1";
+  }
+
+  return false;
 }
 
 /**
@@ -1344,7 +1418,23 @@ export function checkBashWords(command: string, cwd: string, mode: "max" | "basi
   // the exemption, which is why `ssh` plus any sensitive path was the single
   // largest block category in one real session. `shellSourceSegments` descends
   // into `ssh HOST '…'`, `sh -c '…'` and heredocs fed to a shell.
+  // A heredoc whose reader is NOT a shell is data the caller wrote, and the
+  // body's path words are not files this command resolves. `cat > x.ts <<'TS'`
+  // containing `.env` in a test fixture read as a sensitive-path read, which is
+  // how 7 of the commands measured in one session were blocked: the model was
+  // blocked from writing the very test that would prove the blocker wrong.
+  //
+  // Stripping is safe because the shell-fed case is walked as its own segment:
+  // `sh <<EOF … cat .env … EOF` produces the segment `sh <<EOF\ncat .env\nEOF`,
+  // whose path words are then judged. Verified before relying on it: that case
+  // still blocks after this change (the regression test asserts both halves).
   const segments = shellSourceSegments(command.normalize("NFKC"));
+  // Bodies fed to a shell are stripped from the segment too, and then re-added
+  // as their own segment below, so the path rule still judges them. Without
+  // this the `sh <<EOF` half of the heredoc distinction was lost: the segment
+  // kept its body in one place and lost it in the other, and `sh <<EOF cat .env
+  // EOF` stopped blocking while the adversarial suite still expected it to.
+  const shellFedBodies = heredocsFedToShell(command.normalize("NFKC"));
   for (const [i, segment] of segments.entries()) {
     // A names-only read proves a variable EXISTS without emitting anything after
     // the `=`: `grep -o '^[A-Z_]*=' .env`. This is the remedy the block message
@@ -1358,10 +1448,49 @@ export function checkBashWords(command: string, cwd: string, mode: "max" | "basi
     // earned. Strip only the dispatcher's quoted data; every other segment is
     // judged raw, so `cat '.env'` and `scp .env host:` still block.
     const isDispatcherOuter = segments.length > 1 && i === 0;
-    const reason = judgePathSegment(isDispatcherOuter ? withoutQuotedData(segment) : segment, cwd, mode);
+    // A heredoc body that is data carries no command, so judge only the line
+    // that declared it. A shell-fed body is judged as its own segment instead,
+    // added by the loop below.
+    const judgedSegment = isDispatcherOuter
+      ? withoutQuotedData(segment)
+      : stripHeredocBodies(segment);
+    const reason = judgePathSegment(judgedSegment, cwd, mode);
+    if (reason) return reason;
+  }
+
+  // A heredoc handed to a shell is a script, so its body is judged as source.
+  for (const body of shellFedBodies) {
+    const reason = judgePathSegment(body, cwd, mode);
     if (reason) return reason;
   }
   return undefined;
+}
+
+/**
+ * Index of the search-pattern operand in a search command's words, or -1.
+ *
+ * Only the bare verbs are recognised, and only when the pattern is positional.
+ * `grep -f FILE` / `--file=FILE` read the pattern FROM a file, so the operand is
+ * a real read and nothing is exempted.
+ */
+function searchPatternOperandIndex(words: string[]): number {
+  const SEARCH_VERBS = new Set(["grep", "egrep", "fgrep", "rg", "ag", "ack"]);
+  const first = (words[0] ?? "").toLowerCase().split("/").pop() ?? "";
+  if (!SEARCH_VERBS.has(first)) return -1;
+  // `-f` makes the PATTERN come from a file; `-F` is fixed-strings and harmless.
+  if (words.some((w) => w === "-f" || w === "--file" || w.startsWith("--file=") || /^-[a-zA-Z]*f[a-zA-Z]*$/.test(w))) {
+    return -1;
+  }
+  for (let i = 1; i < words.length; i++) {
+    const w = words[i]!;
+    if (w.startsWith("-")) {
+      // `-e PATTERN` marks the pattern explicitly; its value is one.
+      if (w === "-e" || w === "--regexp") return i + 1 < words.length ? i + 1 : -1;
+      continue;
+    }
+    return i;
+  }
+  return -1;
 }
 
 /**
@@ -1373,14 +1502,29 @@ function judgePathSegment(segment: string, cwd: string, mode: "max" | "basic" | 
   const judged = withoutMetadataCommands(segment);
   if (judged !== null) {
     const judgedWords = shellWords(judged.normalize("NFKC"));
-    for (const word of judgedWords) {
+    // A search tool's PATTERN operand is a needle, not a file it opens:
+    // `grep -rn "credentials.json" src/` looks FOR that string, and blocking it
+    // leaves no way to find where a credential store is referenced -- measured,
+    // 4 of 36 unique blocked commands in one session were this shape
+    // (`auth.json`, `process.env`, `API.Key`, `.pem`).
+    //
+    // One operand wide, and never a search TARGET: `grep x .env` still blocks
+    // because the `.env` operand is not the pattern. `shellWords` has already
+    // removed the wrapping quotes, so the pattern arrives bare and resolves as a
+    // path -- which is exactly why position, not quoting, is the discriminator.
+    const needleIdx = searchPatternOperandIndex(judgedWords);
+    const openableWords = needleIdx === -1
+      ? judgedWords
+      : judgedWords.filter((_, i) => i !== needleIdx);
+
+    for (const word of openableWords) {
       const pathReason = checkPathSensitivity(resolvePath(cwd, word));
       if (pathReason.matched && (mode === "max" || mode === "auto")) {
         return `command references protected path: ${word}`;
       }
     }
 
-    const mentionsSensitivePath = judgedWords.some((w) => checkPathSensitivity(resolvePath(cwd, w)).matched);
+    const mentionsSensitivePath = openableWords.some((w) => checkPathSensitivity(resolvePath(cwd, w)).matched);
     const readsOrTransforms = judgedWords.some((w) =>
       TRANSFORM_COMMANDS.has(w.toLowerCase().split("/").pop() ?? w.toLowerCase())
     );

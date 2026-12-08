@@ -505,6 +505,34 @@ export function shellSourceSegments(command: string): string[] {
 }
 
 /**
+ * Does this shell source run a shell that would read a heredoc fed to it?
+ *
+ * Split out of heredocsFedToShell so the outer line and every remote/dispatched
+ * segment are judged by one rule instead of two that can drift.
+ */
+function heredocReaderIsShell(source: string): boolean {
+  return commandWords(source).some((w) => {
+    const target = unwrapWord(w.word, w.args);
+    const base = basename(target.word).toLowerCase();
+    if (SHELLS.has(base)) return true;
+    // `docker exec C sh …`: the shell is an argument.
+    if (base === "docker" || base === "podman") {
+      return target.args.some((a) => SHELLS.has(basename(a)));
+    }
+    // `ssh h sh …`: the remote command is the payload, and its first word runs.
+    if (base === "ssh" || base === "scp") {
+      return target.args.some((a, i) => {
+        if (a.startsWith("-")) return false;
+        const prev = target.args[i - 1] ?? "";
+        if (SSH_VALUE_FLAGS.has(prev)) return false;
+        return SHELLS.has(basename(a));
+      });
+    }
+    return false;
+  });
+}
+
+/**
  * A heredoc that is fed to a shell AS A SCRIPT is source, not data.
  *
  * `sh <<EOF` … `EOF` runs the body, so dropping heredoc bodies unconditionally
@@ -535,18 +563,17 @@ export function heredocsFedToShell(command: string): string[] {
     // and `docker exec c sh <<EOF` all run the body. Looking only at the FIRST
     // command word missed every one of those, so a dump could be hidden behind a
     // wrapper. Any shell in the pipeline before the `<<` witnesses the heredoc.
+    //
+    // A shell can also be the PAYLOAD rather than the command: `ssh h sh <<EOF`
+    // puts `sh` in argument position, and `ssh h 'sh -s' <<EOF` puts it inside
+    // the remote command string. Both run the body on the remote host, and both
+    // were missed while the local `sh -s <<EOF` equivalent was caught -- measured,
+    // not assumed: `ssh h 'sh -s' <<EOF … env … EOF` returned clean from both
+    // checkBashExfil and checkBashWords. The walk already descends into the extra
+    // segments, so only this witness test has to agree.
     const beforeHeredoc = line.slice(0, m.index);
-    const words = commandWords(beforeHeredoc);
-    const feedsShell = words.some((w) => {
-      const target = unwrapWord(w.word, w.args);
-      const base = basename(target.word).toLowerCase();
-      if (SHELLS.has(base)) return true;
-      // `docker exec C sh …`: the shell is an argument.
-      if (base === "docker" || base === "podman") {
-        return target.args.some((a) => SHELLS.has(basename(a)));
-      }
-      return false;
-    });
+    const feedsShell = heredocReaderIsShell(beforeHeredoc) ||
+      shellSourceSegments(beforeHeredoc).some((seg) => heredocReaderIsShell(seg));
     if (feedsShell) bodies.push(body.join("\n"));
 
     i = j;

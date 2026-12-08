@@ -2,6 +2,98 @@
 
 All notable changes to `leakguard` are documented here.
 
+## [0.13.7] - 2026-12-08
+
+Replay of **164 distinct blocked bash commands** from this machine's own session
+corpus (`~/.pi/agent/sessions`, 2026-12 onward), scored by calling
+`checkBashExfil` and `checkBashWords` directly on each command. Baseline was
+already-broken versus what the previous entry claimed: the corpus still held 68
+blocks, not 30, and the largest class was **not** a real leak.
+
+After this release: **52** blocked, of which 31 are the `ssh` + sensitive-path /
+credential-name class that this release deliberately does NOT loosen.
+
+One **false negative** was found and fixed; it outranks every tuning item below.
+
+### Security — a heredoc fed to a REMOTE shell was not seen as source
+
+`ssh h 'sh -s' <<'EOF' … EOF` runs the body on the remote host, but
+`heredocsFedToShell()` only looked for a shell in
+**command position** (plus `docker exec`). The local equivalent
+(`sh -s <<'EOF'`) was caught; the `ssh` spelling returned clean from both
+`checkBashExfil` and `checkBashWords`. `ssh h sh <<'EOF' … env … EOF` was clean
+too.
+
+The witness test is now one function, `heredocReaderIsShell()`, asked of the
+outer line **and** of every segment `shellSourceSegments` descends into, so
+`ssh h 'sh -s'`, `ssh h bash` and the local spellings cannot drift apart again.
+
+This had to land **before** the path-layer loosening below, otherwise stripping
+inert heredoc bodies would have opened a hole rather than removed a false
+positive. Both halves are asserted:
+`ssh h 'sh -s' <<EOF env EOF` blocks, `cat > notes.sh <<EOF env EOF` does not.
+
+### Fixed — heredoc bodies that are DATA were read as file access
+
+`cat > t.ts <<'TS' … ".env" … TS` blocked as a sensitive-path read, because the
+path rule scanned the whole segment including a body no shell will ever run.
+7 of the measured commands were this shape — the model was blocked from writing
+the test that would prove the blocker wrong. The exfil layer already stripped
+inert heredocs (`stripHeredocBodies`); the path layer now agrees, and shell-fed
+bodies are re-judged as their own segment.
+
+### Fixed — a search PATTERN is a needle, not a file
+
+`grep -rn "credentials.json" src/` looks *for* that string; it does not open the
+file. `shellWords` strips the wrapping quotes, so the pattern arrived bare,
+resolved to a sensitive path and blocked a repo-wide grep for a symbol. 4 of 36
+unique blocked commands were this shape (`auth.json`, `process.env`, `API.Key`,
+`.pem`).
+
+The exemption is **one operand wide**, recognised by position
+(`searchPatternOperandIndex`), and void under `-f`/`--file`, where the pattern is
+read *from* a file. `grep x .env` still blocks, because `.env` is not the
+pattern; `cat "auth.json"` is not a search at all and still blocks.
+
+### Fixed — the names-only remedy was blocked by the dump rule
+
+`printenv | grep -o '^ENGRAM[A-Z_]*'` and `env | cut -d= -f1` are the remedy the
+block message itself prints ("Need a count, a yes/no, or the key NAMES?"), and
+both were blocked by the same rule as `env`. `reducesDumpToCount` is now
+`reducesToNamesOnly` as well: a names shape passes only when the sink is a
+`grep -o` whose pattern `isNamesOnlyPattern` accepts (shared with the
+sensitive-path layer so the two cannot drift), or `cut -f1` without `-c` and
+without a field range.
+
+Rejected because they print VALUES: `grep -i word`, `grep -o 'secret'`,
+`cut -d= -f2`, `cut -c1-40`, `cut -d= -f1-2`, `sort`, and every names-only sink
+followed by an egress (`… | nc host 9999`).
+
+### Fixed — committed env templates were unreadable
+
+`.env.example`, `.env.sample`, `.env.template` and `.env.dist` are the files
+`.gitignore` is written *around*: placeholders, tracked on purpose. An exact-name
+list, not a `.env.*` wildcard, because `.env.local` and `.env.production` hold
+real values and still block.
+
+### Deliberately NOT loosened
+
+The 31 remaining `ssh` blocks of shape `ssh h '… ~/.picoclaw/.security.yml …'`
+are kept. The name set (`authorization|token|secret|password|…`) and the path
+list (`~/.ssh/`, `.env`, `.security.yml`) are the conservative layer, and a value
+reaches `.security.yml` exactly the way it reaches `.env`. The `hasNamedSecretValue`
+test was measured against these and is **not** what blocks them, so there is no
+false positive left to chase — only the plain "remote command naming a credential
+store" rule, working as designed.
+
+### Also changed
+
+* `reducesDumpToCount` → `reducesToNamesOnly`; `checkPathSensitivity` gained the
+  template exemption; `searchPatternOperandIndex` added; `unquoteOperand` was
+  written, measured to be a no-op (`shellWords` already unquotes), and removed.
+* `npm run typecheck` clean; **367** tests pass (361 before, 6 new), including
+  the 97-case adversarial suite.
+
 ## [0.13.6] - 2026-12-06
 
 Audit of one real session (`01a2430a`, 411 entries, 1,612 tool results, 83 bash
