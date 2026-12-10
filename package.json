@@ -1,24 +1,21 @@
 {
   "name": "leakguard",
-  "version": "0.13.9",
-  "description": "Secret-exposure seatbelt for AI coding agents. One detection engine (betterleaks), two hosts: pi.dev and OpenCode.",
-  "main": "./packages/oc-leakguard/index.ts",
+  "version": "1.0.0",
+  "description": "A betterleaks detection policy and a fail-closed commit gate. No runtime blocking, no redaction: the agent is not judged while it works.",
   "type": "module",
+  "private": true,
   "scripts": {
-    "test": "tsx --test security.test.ts exfil-0.13.2.test.ts sensitive-path.test.ts context.test.ts llm-hints.test.ts coverage.test.ts shape.test.ts engine.test.ts session-2026-12-06.test.ts session-2026-12-04.test.ts redproof.test.ts egress-basic-auth-fp.test.ts adversarial.test.ts packages/oc-leakguard/egress.test.ts",
-    "typecheck": "tsc --noEmit && tsc --noEmit --skipLibCheck --target es2022 --moduleResolution bundler --module esnext packages/oc-leakguard/index.ts",
-    "ensure-engine": "sh scripts/ensure-engine.sh",
-    "test:core-sync": "scripts/sync-core.sh --check"
+    "verify": "python3 scripts/verify-engine.py",
+    "install-config": "sh scripts/install-engine-config.sh",
+    "check-config": "sh scripts/install-engine-config.sh --check",
+    "ensure-engine": "sh scripts/ensure-engine.sh"
   },
   "keywords": [
-    "pi",
-    "pi-package",
-    "pi-extension",
-    "opencode",
-    "security",
+    "betterleaks",
     "secrets",
-    "dlp",
-    "betterleaks"
+    "detection-policy",
+    "pre-commit",
+    "dlp"
   ],
   "author": "calionauta",
   "license": "MIT",
@@ -26,40 +23,15 @@
     "type": "git",
     "url": "git+https://github.com/calionauta/leakguard.git"
   },
-  "pi": {
-    "extensions": [
-      "./index.ts"
-    ]
-  },
-  "peerDependencies": {
-    "@earendil-works/pi-coding-agent": ">=0.74.0"
-  },
-  "devDependencies": {
-    "@earendil-works/pi-coding-agent": ">=0.74.0",
-    "tsx": "^4.0.0",
-    "typescript": "^5.0.0"
-  },
   "engines": {
     "node": ">=20"
   },
   "files": [
-    "index.ts",
-    "security.ts",
-    "engine.ts",
-    "context.ts",
-    "llm-hints.ts",
-    "shape.ts",
-    "core",
-    "packages",
+    "config",
     "hooks",
     "scripts",
     "docs",
     "README.md",
     "CHANGELOG.md"
-  ],
-  "exports": {
-    ".": "./packages/oc-leakguard/index.ts",
-    "./pi": "./index.ts",
-    "./oc": "./packages/oc-leakguard/index.ts"
-  }
+  ]
 }
