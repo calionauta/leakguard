@@ -43,8 +43,6 @@
 #   lg-aws-access-key-id      the ID alone: engine's aws-access-token declares
 #                             a `components` companion, so an unpaired AKIA/ASIA
 #                             matches nothing
-#   lg-private-key-header     the HEADER only: engine's private-key needs a
-#                             full block with a >=64-char body
 #   lg-hashicorp-vault-token  hvs. tokens of 20..89 chars: engine's
 #                             vault-service-token needs 90..120
 #   lg-slack-token            the legacy `xoxs` prefix only: stock covers
@@ -62,6 +60,19 @@
 #                       for weeks that `\w` was narrower than `[0-9A-Za-z_-]`;
 #                       it is not, the sets are identical. The rule was a
 #                       character-for-character copy that only added AIza<36>.
+#
+# DELETED 2026-12-10, a fourth case with a different shape -- worth recording
+# because the first three were "same regex, second finding" and this one is not:
+#
+#   lg-private-key-header   the header alone. Measured value-level against a real
+#                       block: on a full `-----BEGIN ... PRIVATE KEY----->` block
+#                       the engine's `private-key` fires AND this rule fired again
+#                       on the header, so one key was reported as two findings and
+#                       redacted twice. On a header with no body (or an invalid
+#                       body) this rule fired ALONE -- i.e. its only exclusive
+#                       coverage was payloads that carry no key material at all.
+#                       A file holding nothing but a PEM header is not a leaked
+#                       credential, so nothing real was lost. 5 rules -> 4.
 #
 # Every rule below also sets `confidence`, because the engine's own
 # precedence machinery (--confidence, and the confidence a finding carries)
@@ -176,16 +187,6 @@ keywords = ["akia", "asia", "abia", "acca"]
 confidence = 'high'
 
 # `[A-Z0-9 ]` and not `[A-Z ]`: the engine's own private-key rule spells
-# `[ A-Z0-9_-]{0,100}`, and the narrower form silently missed PGP2 and any
-# header carrying a digit. The block still has to say PRIVATE KEY, so this is
-# a shape test, not a loosening.
-[[rules]]
-id = "lg-private-key-header"
-description = "PEM private key header, without requiring the full block body."
-regex = '''(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)'''
-keywords = ["-----begin", "private key-----"]
-confidence = 'high'
-
 # ===========================================================================
 # Generated state, vector stores, caches — not source.
 # ===========================================================================
@@ -201,7 +202,7 @@ paths = [
   '''\.next/''',
   '''__pycache__/''',
 ]
-targetRules = ["lg-anthropic-openai-key", "lg-slack-token", "lg-aws-access-key-id", "lg-hashicorp-vault-token", "lg-private-key-header"]
+targetRules = ["lg-anthropic-openai-key", "lg-slack-token", "lg-aws-access-key-id", "lg-hashicorp-vault-token"]
 
 # ---------------------------------------------------------------------------
 # Code we do not own: patched by its own project, not us.
@@ -213,7 +214,7 @@ paths = [
   '''(^|/)node_modules/''',
   '''(^|/)third_party/''',
 ]
-targetRules = ["lg-anthropic-openai-key", "lg-slack-token", "lg-aws-access-key-id", "lg-hashicorp-vault-token", "lg-private-key-header"]
+targetRules = ["lg-anthropic-openai-key", "lg-slack-token", "lg-aws-access-key-id", "lg-hashicorp-vault-token"]
 
 # ---------------------------------------------------------------------------
 # Documentation: exists to show what a credential looks like.
@@ -227,7 +228,7 @@ paths = [
   '''(^|/)testdata/''',
   '''(^|/)fixtures?/''',
 ]
-targetRules = ["lg-anthropic-openai-key", "lg-slack-token", "lg-aws-access-key-id", "lg-hashicorp-vault-token", "lg-private-key-header"]
+targetRules = ["lg-anthropic-openai-key", "lg-slack-token", "lg-aws-access-key-id", "lg-hashicorp-vault-token"]
 
 # ---------------------------------------------------------------------------
 # Tests may contain deliberate fake credentials.
@@ -241,7 +242,7 @@ paths = [
   '''(^|/)internal/demo/''',
   '''\.test\.mjs$''',
 ]
-targetRules = ["lg-anthropic-openai-key", "lg-slack-token", "lg-aws-access-key-id", "lg-hashicorp-vault-token", "lg-private-key-header"]
+targetRules = ["lg-anthropic-openai-key", "lg-slack-token", "lg-aws-access-key-id", "lg-hashicorp-vault-token"]
 
 # ---------------------------------------------------------------------------
 # Placeholders that merely look like keys.

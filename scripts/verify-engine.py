@@ -271,6 +271,7 @@ DUP_CASES = [
     ("github classic", A + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"),
     ("github fine-grained", "github" + "_pat_" + ("aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3gH5jK7lM9nP1rS3tU5vW7xY9zA1bC3dE5gH7jK9mN" * 2)[:82]),
     ("anthropic", S + "ant-api03-" + ("Zq7Xm2Lp9Rt4Wv6Nb8Kc3Hd5Jf1Ga4Be6Ci8Do" * 4)[:93] + "AA"),
+    ("private key block", "-----BEGIN OPENSSH " + "PRIVATE KEY-----\n" + ("b3BlbnNzaC1rZXktdjEAAAAABG5vbmU" * 6)[:120] + "\n-----END OPENSSH " + "PRIVATE KEY-----"),
     ("vault long", "hvs" + "." + ("r7OSJoRuWlG6g3Ot" * 7)[:100]),
     ("vault short", "hvs" + "." + ("WlG6g3OtR7oSJoRu" * 4)[:40]),
     ("google", "AIza" + ("8ffUF0eWm2Lp9Rt4Wv6Nb8Kc3Hd5Jf1Ga" * 2)[:35]),
