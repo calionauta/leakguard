@@ -83,7 +83,7 @@ for cand in (os.path.join(HOME, ".bin", "betterleaks"), os.path.join(HOME, "bin"
 
 if not ENGINE:
     print("  FAIL  engine missing - install with ~/.bin/betterleaks-update", file=sys.stderr)
-    print("        pi-leakguard runs DEGRADED: path guards only, no secret scanning", file=sys.stderr)
+    print("        without it the commit gate is FAIL-CLOSED: no commit succeeds", file=sys.stderr)
     sys.exit(2)
 
 say("engine: " + ENGINE)

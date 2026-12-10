@@ -3,26 +3,23 @@
 #
 # WHAT THIS IS AND IS NOT
 #
-# This is NOT the runtime gate. Both hosts check the engine themselves and report
-# a degraded state to the human AND to the model:
+# Nothing else checks the engine on your behalf any more. As of 1.0.0 there is no
+# runtime host to notice it is missing: the commit gate is FAIL-CLOSED, so a host
+# without the engine cannot commit at all, and there is no process to warn a human
+# before that happens. This script is the offer, and scripts/check-installs.sh is
+# the audit.
 #
-#   pi        index.ts startup notify + before_agent_start, so an agent never
-#             spends a turn believing a credential gate is armed when it is not
-#   opencode  offerInstall() at load
-#
-# So this script exists for the narrow case those do not cover: offering the
-# install ONCE, at install time, when a terminal is present and the user is
-# already waiting. It is wired as the npm `ensure-engine` script and is run by
-# hand or by a packaging step -- not by `prepare`, because a git install is
-# headless and a prompt there breaks the install (see CHANGELOG 0.13.0).
+# It is wired as the npm `ensure-engine` script and is run by hand or by a
+# packaging step -- not by `prepare`, because a git install is headless and a
+# prompt there breaks the install (see CHANGELOG 0.13.0).
 #
 # TWO KINDS OF "DRIFT", which are not interchangeable:
 #
-#   engineStatus() (runtime)  compares the pinned VERSION file against the
-#                             binary that is actually running. Answers "have the
-#                             rules changed since this was reviewed?" -- the
-#                             question that matters for trust, because rules are
-#                             compiled into the binary.
+#   scripts/verify-engine.py  compares the pinned VERSION file against the binary
+#                             that is actually running, plus nine checks on the
+#                             policy. Answers "have the rules changed since this
+#                             was reviewed?" -- the question that matters for
+#                             trust, because rules are compiled into the binary.
 #   this script               asks the vendored updater whether a NEWER RELEASE
 #                             exists. Answers "should I update?".
 #
@@ -91,8 +88,8 @@ if [ -n "$found" ]; then
 fi
 
 warn "leakguard: the betterleaks detection engine is not installed."
-note "  Without it, credential detection is DEGRADED: path guards and the"
-note "  judgement layers still apply, but secret scanning does not run."
+note "  The commit gate is FAIL-CLOSED: without the engine, no commit succeeds"
+note "  on this machine until it is installed."
 note ""
 
 # Never prompt in a non-interactive context. A pipeline must not hang on a
@@ -122,7 +119,7 @@ case "$answer" in
     if "$installer"; then
       note "done. Verify with: ~/.bin/betterleaks --version"
     else
-      warn "install failed; the extension will run DEGRADED until it succeeds"
+      warn "install failed; commits stay blocked until it succeeds"
     fi
     ;;
   *)
