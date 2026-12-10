@@ -5,6 +5,11 @@
 here because it is the layer that actually stops a credential reaching a commit,
 and until now it existed on exactly two machines with no history and no review.
 
+As of 1.0.0 this gate is not one layer among several: it is the only point where
+a detection verdict still changes an outcome. Everything that used to judge a
+tool call before it ran has been removed, for reasons recorded in the CHANGELOG
+and measured against a real session.
+
 ## Install
 
 ```sh
@@ -24,9 +29,9 @@ Nothing else. It is plain POSIX `sh` with no dependency beyond the engine.
 | chain to repo-local hooks | a global `core.hooksPath` otherwise SHADOWS `~/.git/hooks`, silently disabling every repo's own hook |
 
 Everything else is delegated to betterleaks, with the same binary and the same
-config the pi extension and the OpenCode plugin use. **Do not re-implement an
-engine rule here.** That is the copy that drifts, and it is why the 31 regexes
-were deleted from the extension.
+policy file (`config/betterleaks.toml`) that `scripts/install-engine-config.sh`
+installs. **Do not re-implement an engine rule here.** That is the copy that
+drifts, and it is why the 31 regexes were deleted from the extension in 0.13.
 
 ## Traps this file already accounts for
 
@@ -43,8 +48,9 @@ were deleted from the extension.
 ## Verifying it actually blocks
 
 A gate that is installed but inert is the failure mode worth worrying about.
-`scripts/verify-engine.py` checks the extension side; for the gate, commit a
-file containing a credential in a throwaway repo and confirm it is refused:
+`scripts/verify-engine.py` checks the engine and the policy; for the gate itself,
+commit a file containing a credential in a throwaway repo and confirm it is
+refused:
 
 ```sh
 d=$(mktemp -d); cd "$d"

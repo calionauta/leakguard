@@ -2,6 +2,97 @@
 
 All notable changes to `leakguard` are documented here.
 
+## [1.0.0] - 2026-12-10
+
+**BREAKING: leakguard is no longer a runtime extension.** The repository becomes
+what it already was in practice: a betterleaks detection policy, a fail-closed
+commit gate, and the scripts that keep both installed. All pre-action tool-call
+judgement and output redaction are removed.
+
+### Motivation (measured, not estimated)
+
+One real session was used as the input: 6,542 commands through the pi host, engine
+1.9.0, a full VPS migration. It produced **182 blocked tool calls**, and 158 of
+those were followed by another command on the same topic. The block moved the
+work; it did not stop it.
+
+- **37 of the 182** printed only a name, a shape or one permission bit and never a
+  value: `cat ~/.ssh/id_ed25519.pub` (a PUBLIC key), `chmod 600` on a secrets file
+  (a tightening), `.env.example` (a template), `rsync --exclude=server.env` (the
+  command that EXCLUDES the secret), and prose in a `--purpose "…"` string that
+  merely named a path.
+- **The same intention got opposite verdicts.** `ssh h 'ls ~/.secrets/' | wc -l`
+  passed while `… | sort` was blocked. `chmod 600` was blocked while `chmod 700`
+  was not.
+- **10 blocks were followed by a helper script**, and two of those helpers read a
+  credential through a path assembled at runtime — `chr(126)+chr(47)+…` — which no
+  argv pattern can see. Replayed against the code as it stood, four one-line
+  evasions passed unblocked: a helper in `/tmp`, `python3 -c` with an assembled
+  path, `chr()`, and `base64 -d`.
+- **179 of the 182 still blocked** at the moment this change was made, so the
+  false-positive set was not historical residue: it was the current behaviour.
+- `/leakguard allow-once` — the escape hatch the block message advertised — was
+  used **zero** times, because the same message explained that it does not release
+  a blocked tool call.
+
+A layer that is wrong 37 times out of 182, and is bypassed in one line by an agent
+that simply writes a file, is not a boundary. It is cost: 182 turns, plus a
+tutorial in ten ways around it. The one thing it demonstrably did was redact 11
+tool outputs, which is the job of the gate and of the scanner, not of a regex set
+in front of every shell command.
+
+### Removed
+
+- Pre-action judgement: `index.ts`, `security.ts`, `llm-hints.ts`, `shape.ts`,
+  `engine.ts`, `red-proof.ts`, `describe-file.ts`, `core/egress.ts`,
+  `core/shell-lex.ts`, `core/path-guard.ts`, `core/engine-client.ts`.
+- Output redaction (`tool_result`), `[LEAKGUARD_REDACTED]`, and the audit log.
+- The pi extension and the OpenCode plugin (`packages/`), plus `install-oc.sh` and
+  `sync-core.sh`. **Nothing protects an agent session at runtime after this.**
+- The `/leakguard mode|allow-once|trust|describe|stats` commands.
+- `lg-private-key-header`: measured value-level, on a real private key block the
+  engine's own `private-key` rule fired AND this one fired again on the header, so
+  one key became two findings and was redacted twice. Its only exclusive coverage
+  was a header with no valid body — payloads that carry no key material and are
+  not a leaked credential. 5 local rules -> 4.
+- 13 test files and the `tsc`/`tsx` toolchain. Nothing here compiles any more.
+
+### Fixed by removal, not by another regex
+
+Every case in the list above is a false positive that no longer needs a rule to
+exclude it. `.pub` is public, `chmod 600` tightens, `.example` is a template,
+`--exclude` subtracts, and a `--purpose` string is prose. The previous answer to
+"this rule is wrong" was a new pattern, and each new pattern produced the next
+false positive; the deleted layer had 31 regexes that were once added this way.
+
+### Kept, and why
+
+- `config/betterleaks.toml` — the detection policy, 4 `lg-*` rules covering gaps
+  the engine declines to match, and 5 path allowlists scoped with `targetRules`.
+  Measured: against purely innocent text (`password = "changeme"`, a
+  `BEGIN CERTIFICATE` header, `${ANTHROPIC_API_KEY}` as a placeholder) the
+  engine's stock config reports `generic-password` in `src/`, `docs/` and
+  `.env.example`; this policy reports nothing, while still catching all seven
+  real-token shapes in `verify-engine.py`.
+- `hooks/pre-commit` — fail-closed, scans the staged diff, chains to repo-local
+  hooks. It is now the only place where a verdict changes an outcome.
+- `scripts/install-engine-config.sh`, `scripts/verify-engine.py`,
+  `scripts/ensure-engine.sh`, `scripts/check-installs.sh`.
+
+### Migration
+
+1. Remove `"git:github.com/calionauta/leakguard"` from `packages` in
+   `~/.pi/agent/settings.json`, **or pi fails to load the extension**.
+2. Remove `~/.config/opencode/plugins/leakguard/`, **or OpenCode fails to load the
+   plugin**.
+3. Delete `~/.pi/agent/leakguard.json` and `~/.pi/agent/leakguard-audit.jsonl`.
+4. `scripts/install-engine-config.sh --check` to confirm the installed policy is
+   the reviewed one, and `python3 scripts/verify-engine.py` for the nine checks.
+5. The gate is unchanged: `~/.git-hooks/pre-commit` plus `core.hooksPath`.
+
+Nothing warns you that runtime detection is gone, because nothing is running to
+warn you. That silence is deliberate and it is the part to internalise.
+
 ## [0.13.9] - 2026-12-08
 
 The detection policy had no home. `config/betterleaks.toml` existed only at
