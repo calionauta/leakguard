@@ -1,6 +1,6 @@
 # betterleaks engine — installation and update policy
 
-`pi-leakguard`, its git hook, and the OpenCode plugin all delegate detection to
+The git commit gate — and, since 1.0.0, only the gate — delegates detection to
 the **same** betterleaks binary. Without it, only path guards and the judgement
 layers work; credential detection is off.
 
@@ -43,20 +43,22 @@ opt-in after users objected to opt-out telemetry; CI guidance for security
 scanners is to pin exact versions and explain rescans, because silent rule
 updates make two runs of the same commit disagree.
 
-## How the human and the model find out
+## How the human finds out
 
-Nothing depends on the model remembering to check.
+Nothing depends on the model, because there is no model-side surface left: the
+runtime hosts that used to report a degraded engine at `session_start` and inject
+a line at `before_agent_start` were removed in 1.0.0.
 
 | surface | when | what |
 |---|---|---|
-| pi extension | `session_start` | warning if absent or drifted |
-| pi extension | `before_agent_start` | one-line context injected into the run |
-| git hook | every commit | drift reported, commit allowed |
-| OpenCode plugin | `session.created` | warning if absent or drifted |
+| git hook | every commit | fail-closed — no engine, no commit |
+| `scripts/check-installs.sh` | when run | hook, engine and policy, per host |
+| `scripts/verify-engine.py` | when run | nine checks, including drift and behaviour |
 
-The `before_agent_start` injection is what makes this work for an agent rather
-than only for a person: the model sees the state at the start of the run, so it
-does not have to discover a degraded gate halfway through a task.
+The consequence to internalise: a missing engine is no longer a quietly weaker
+guard, it is a wall on the next commit. That is louder than a warning and it
+arrives later, which is why `check-installs.sh --remote` belongs in the routine
+after any host is rebuilt.
 
 ## Concretely
 
@@ -76,11 +78,10 @@ working one, so a broken download cannot take the git hook down with it.
 
 ## Where the install is offered
 
-- **`pi install git:github.com/calionauta/leakguard`** — a `prepare` script
-  checks for the engine and, in an interactive terminal, asks whether to install
-  it. In CI (`CI` set, or no TTY) it never prompts and never downloads; it prints
-  the command and exits 0, so an install in a pipeline cannot hang.
-- **The extension itself** — if the engine is still missing at `session_start`,
-  it reports DEGRADED and names the exact command. It does not install on its
-  own initiative mid-session.
-- **The OpenCode plugin** — same report at `session.created`, no install.
+- **`scripts/ensure-engine.sh`** (npm `ensure-engine`) — checks for the engine
+  and, in an interactive terminal, asks whether to install it. In CI (`CI` set, or
+  no TTY) it never prompts and never downloads; it prints the command and exits 0,
+  so an install in a pipeline cannot hang. It is a one-time offer, not a runtime
+  monitor.
+- **Nowhere else.** There is no session-start hook to notice the engine is gone
+  mid-task, by design: the gate stops the commit, and that is the whole signal.

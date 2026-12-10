@@ -1,7 +1,7 @@
 # Config policy — where detection decisions live
 
 The engine binary ships 471 rules. `config/betterleaks.toml` is the layer on top
-of it: five `lg-*` rules for shapes the engine requires a marker for, plus the
+of it: four `lg-*` rules for shapes the engine requires a marker for, plus the
 allowlists that keep the engine's own `generic-*` rules from crying wolf.
 
 This file is versioned **here** and installed to
@@ -89,8 +89,8 @@ requirement in both directions:
   same problem. A credential in a doc is still a credential.
 - **`targetRules` scoped to `lg-*`** → a test-file allowlist does not reach the
   engine's `generic-*` rules, which is exactly where test-fixture noise lands
-  (measured: the repo's own scan reported seven `generic-*` findings in
-  `security.test.ts`).
+  (measured before 1.0.0: the repo's own scan reported seven `generic-*` findings
+  in `security.test.ts`).
 
 So the scoping is per allowlist, decided by what the allowlist is FOR, and
 `verify-engine.py` check 5 enforces that no path allowlist is unscoped.
@@ -120,14 +120,13 @@ which knows what its own low confidence means, not to a caller filtering on it.
 The engine has 218 rules that can ask the provider whether a finding is live
 (`ValidationStatus`: `valid`, `revoked`, …). The answer is the most actionable
 thing you can be told — "revoked" means it was exposed and already rotated,
-"valid" means act now — and the TypeScript client discarded the field entirely
-until this change.
+"valid" means act now. The field is read straight from the engine's JSON report.
 
 It is enabled **only in `hooks/pre-commit`**, because it makes network requests.
 Measured on this host: a 14 KB payload went 0.05s → 0.29s with `--validation`.
-A scanner that runs on every tool call should not contact eight third parties
-each time; a commit is one run, in front of a human, where that cost buys a
-verdict.
+A scanner that ran on every tool call should not contact eight third parties each
+time; a commit is one run, in front of a human, where that cost buys a verdict.
+Since 1.0.0 the commit is the only run there is.
 
 The hook bounds the call at 20s and falls back to the same scan **without**
 validation if it times out. Losing the verdict is acceptable; losing the gate,
