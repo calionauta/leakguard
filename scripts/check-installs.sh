@@ -50,8 +50,18 @@ check_pi() {
   home="${1:-$HOME}"
   checkout="$home/.pi/agent/git/github.com/calionauta/leakguard"
 
+  # The checkout is pi's own clone, created by `pi install` and recreated only
+  # by it. Its absence is NOT a finding on a host that no longer lists
+  # git:github.com/calionauta/leakguard in settings.json -- that is the retired
+  # state, deliberately reached, and asking the reader to reinstall a package
+  # they just removed would undo it.
   if [ ! -d "$checkout" ]; then
-    bad "no checkout at $checkout (install: pi install git:github.com/calionauta/leakguard)"
+    if grep -q 'calionauta/leakguard' "$home/.pi/agent/settings.json" 2>/dev/null; then
+      bad "listed in settings.json but no checkout at $checkout"
+      hint "fix: pi install git:github.com/calionauta/leakguard (or drop it from packages[])"
+    else
+      good "not installed as a pi package (retired: the ruleset and hook do not need it)"
+    fi
     return
   fi
 
@@ -78,6 +88,23 @@ check_pi() {
 # ---------------------------------------------------------------------------
 check_oc_files() {
   head_ "opencode plugin (files)"
+  home="${1:-$HOME}"
+
+  # 1.0.0 deleted the OpenCode host: it was an extension of a runtime that now
+  # loads none. On such a host the ABSENCE of the plugin directory is the
+  # correct state, and reporting it as a defect sends the reader to run
+  # install-oc.sh, which reinstalls the thing the migration removed. Only call
+  # the absence a problem while the script that installs it still exists.
+  if [ ! -d "$home/.config/opencode/plugins/leakguard" ]; then
+    if [ -f "$ROOT/scripts/install-oc.sh" ]; then
+      bad "no plugin at $home/.config/opencode/plugins/leakguard"
+      hint "fix: sh scripts/install-oc.sh"
+    else
+      good "no OpenCode plugin (retired: 1.0.0 ships the ruleset and hook only)"
+    fi
+    return
+  fi
+
   if sh "$ROOT/scripts/install-oc.sh" --check >/dev/null 2>&1; then
     good "installed plugin matches the repo"
   else
