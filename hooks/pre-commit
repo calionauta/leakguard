@@ -45,11 +45,24 @@ done
 BL_CFG="${HOME}/.config/betterleaks/betterleaks.toml"
 
 # --- 1. fail closed if the engine is missing ------------------------------
-if [ ! -x "$BL_BIN" ] || [ ! -f "$BL_CFG" ]; then
-  echo "secret-gate: betterleaks is not installed at $BL_BIN" >&2
+# Report WHICH of the two is missing. The combined test used to name the binary
+# unconditionally, so a host with the engine installed and no rule set was told
+# "betterleaks is not installed" and sent to install software it already had --
+# measured on the Contabo 2026-12-11, one commit-blocked host later.
+if [ ! -x "$BL_BIN" ]; then
+  echo "secret-gate: no engine at $BL_BIN (nor ~/bin/betterleaks)" >&2
   echo "  install it with: ~/.bin/betterleaks-update" >&2
   echo "  or bypass once with: git commit --no-verify" >&2
   echo "  (a secret gate that passes when its scanner is gone is not a gate)" >&2
+  exit 1
+fi
+if [ ! -f "$BL_CFG" ]; then
+  echo "secret-gate: engine found at $BL_BIN, but there is no rule set at" >&2
+  echo "  $BL_CFG" >&2
+  echo "  the rules live in the leakguard repo; install them with:" >&2
+  echo "    git clone git@github.com:calionauta/leakguard.git ~/repos/leakguard" >&2
+  echo "    sh ~/repos/leakguard/scripts/install-engine-config.sh" >&2
+  echo "  or bypass once with: git commit --no-verify" >&2
   exit 1
 fi
 
@@ -103,7 +116,16 @@ fi
 #
 # No --validation-status filter: nothing is suppressed. On a commit gate the only
 # safe default is to show every finding and label it.
-VALIDATION_REPORT="$(mktemp -t leakguard-validate)"
+#
+# The XXXXXX is mandatory, not decorative: GNU coreutils 9.4 rejects a bare
+# `-t leakguard-validate` with "too few X's in template" and exits 1, which
+# left VALIDATION_REPORT empty. The gate itself still ran (betterleaks scans
+# fine without a report path) but the live/revoked verdict was silently lost on
+# EVERY commit since coreutils tightened this -- a `2>/dev/null` would have
+# hidden it for another month. Keep the suffix so the file is recognisable in
+# /tmp, and keep the failure visible: if mktemp dies here we have bigger trouble
+# than a missing report.
+VALIDATION_REPORT="$(mktemp -t leakguard-validate.XXXXXX)"
 trap 'rm -f "$VALIDATION_REPORT"' EXIT
 
 # Bounded, and the bound is the point: --validation makes network calls, and a
