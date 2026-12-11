@@ -66,11 +66,25 @@ check_hook() {
     hint "  fix: cp hooks/pre-commit $hooks_path/pre-commit && chmod +x $hooks_path/pre-commit"
     return
   fi
+  # The installed hook is allowed to carry host-local additions, and on this
+  # workstation it does: `gga install` appends a review block that must sit
+  # BEFORE the `exec "$LOCAL_HOOK"` line, because exec replaces the process.
+  # Comparing byte-for-byte therefore reported a diff on every run and taught
+  # the operator to ignore the check. Compare the gate's own body instead: strip
+  # any block delimited by "# ==== ... START/END ====" and compare what remains.
+  strip_local_blocks() {
+    awk '/^# =+ .* START =+ *$/{skip=1; next} /^# =+ .* END =+ *$/{skip=0; next} !skip' "$1" \
+      | grep -v '^[[:space:]]*$'
+  }
   if cmp -s "$ROOT/hooks/pre-commit" "$hooks_path/pre-commit"; then
     good "installed hook matches the repo"
+  elif [ "$(strip_local_blocks "$ROOT/hooks/pre-commit")" = \
+         "$(strip_local_blocks "$hooks_path/pre-commit")" ]; then
+    good "installed hook matches the repo (plus host-local blocks)"
   else
     bad "installed hook DIFFERS from the repo"
     hint "  fix: cp $ROOT/hooks/pre-commit $hooks_path/pre-commit"
+    hint "  (host-local blocks are ignored by this check; only the gate body is compared)"
   fi
 }
 
