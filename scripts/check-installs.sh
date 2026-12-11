@@ -21,14 +21,19 @@
 #
 # Usage:
 #   scripts/check-installs.sh            check this machine
-#   scripts/check-installs.sh --remote   also check server.calionauta.com over ssh
+#   scripts/check-installs.sh --remote   also check the second host over ssh
+#
+# The remote target has NO default on purpose: this repo is public, and a
+# hardcoded host would publish one person's infrastructure as if it were the
+# tool's. Set LEAKGUARD_REMOTE (and optionally LEAKGUARD_REMOTE_DIR) to opt in;
+# --remote without it reports that and checks this machine only.
 #
 # Exit: 0 all good, 1 something needs fixing (each fix is printed).
 
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-REMOTE_HOST="${LEAKGUARD_REMOTE:-deploy@server.calionauta.com}"
+REMOTE_HOST="${LEAKGUARD_REMOTE:-}"
 REMOTE_DIR="${LEAKGUARD_REMOTE_DIR:-~/repos/leakguard}"
 
 problems=0
@@ -114,12 +119,17 @@ check_hook
 check_engine
 
 if [ "$REMOTE" = "1" ]; then
-  printf '\n\033[1m=== %s ===\033[0m\n' "$REMOTE_HOST"
-  if ssh -o ConnectTimeout=20 -o BatchMode=yes "$REMOTE_HOST" \
-      "cd $REMOTE_DIR && sh scripts/check-installs.sh 2>&1" 2>/dev/null; then
-    :
+  if [ -z "$REMOTE_HOST" ]; then
+    warn "--remote needs LEAKGUARD_REMOTE=user@host (no default: this repo is public)"
+    hint "  example: LEAKGUARD_REMOTE=me@box scripts/check-installs.sh --remote"
   else
-    bad "remote check failed or host unreachable"
+    printf '\n\033[1m=== %s ===\033[0m\n' "$REMOTE_HOST"
+    if ssh -o ConnectTimeout=20 -o BatchMode=yes "$REMOTE_HOST" \
+        "cd $REMOTE_DIR && sh scripts/check-installs.sh 2>&1" 2>/dev/null; then
+      :
+    else
+      bad "remote check failed or host unreachable"
+    fi
   fi
 fi
 
